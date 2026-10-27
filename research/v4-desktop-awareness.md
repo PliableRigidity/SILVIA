@@ -1,7 +1,14 @@
 # CAPRI × SILVIA — V4.1 Desktop Awareness & V4.2 Contextual Reactions (design)
 
-**Status:** designed, **not implemented this session.** Author: Claude (autonomous session).
-No awareness code was written or committed. Rationale in §4.
+**Status:** deterministic behaviour **core implemented and unit-tested** (committed); the live
+wiring (real desktop-event capture, GUI/animation/TTS, SILVIA calls) is **deferred** and
+documented. Author: Claude (autonomous session).
+
+> **Important:** V4.1 real-event capture was never built — there is no "validated V4.1 event
+> architecture." What exists now is a **pure, inert decision core**: it reacts to *synthetic*
+> events in tests only. It is not wired to any Win32 source, the GUI, TTS, or SILVIA, so it
+> **cannot produce any proactive behaviour on its own**, and no real desktop awareness is
+> claimed. See §Implemented and §Deferred.
 
 ## 1. Scope (from the brief)
 
@@ -15,6 +22,49 @@ No awareness code was written or committed. Rationale in §4.
 **Explicitly out of scope / forbidden:** continuous screenshots, screen recording, keylogging,
 browsing-history collection, unrestricted file scanning, sending window titles/paths/contents to
 external services.
+
+## Implemented this session — deterministic behaviour core (V4.2)
+
+`capri-silvia/app/Behaviour.cs` (compiled into the app but **not referenced by `Companion`**, so
+inert). Pure decision logic, fully unit-tested, off by default.
+
+- **Event model:** `DesktopEvent { Kind, Detail, Priority }` over kinds `TestFailed, TestPassed,
+  BuildSucceeded, HighCpu, HighMemory, LowBattery, LongSession, IdleReturn`. `DesktopEvents`
+  provides tested threshold helpers (repeated failures, battery, sustained CPU, build-recovered,
+  long session) — the classification layer a real sampler would feed.
+- **`BehaviourController.Decide(event, settings, inConversation, now, localHour)`** returns a
+  `Reaction { Action (Ignore/Expression/Comment/OfferInvestigate), Speak, Kind, Expression,
+  FactContext, Important }`. `DecideBest(events, …)` picks the highest-priority event (flood
+  handling). Guards, in order: enabled → category → do-not-disturb / quiet-hours → active-
+  conversation → professional-mode humour suppression → dedup window → global cooldown →
+  per-kind cooldown → deterministic frequency gate → rolling hourly cap. Important notices
+  (priority ≥ 80, e.g. low battery) bypass humour gating and the hourly cap but are still
+  deduplicated, and **do not consume** the hourly budget.
+- **No LLM per event, no fabrication.** `FactContext` carries only the event's observed detail
+  ("Observed event: … (detail)"), kept separate from any dialogue a model would later generate.
+  Expression cues reuse the V3.2 vocabulary (Professional stays neutral).
+- **Settings** (`BehaviourSettings`, all conservative / opt-in): `Enabled=false`, `Mode`,
+  `Quiet`, `QuietHoursOn`/`QuietFromHour`/`QuietToHour`, `MaxPerHour=4`, `GlobalCooldownSec=180`,
+  `EventCooldownSec=600`, `DedupWindowSec=1800`, `Frequency`, `SpeakEnabled=false`, `Categories`.
+
+**Tests:** `validation/V42BehaviourValidationProgram.cs` (build `-BehaviourTests`) — **14/14 PASS**:
+disabled; observed-facts-only + important battery; global cooldown; per-kind cooldown; dedup
+window; do-not-disturb; quiet hours; professional mode; conversation suppression; hourly cap
+(rolling, important exempt); flood prioritisation; frequency gate (0/100); category filter; V4.1
+thresholds. Regression after adding the module: transport **10/10**, smoke **95 / 93 PASS / 2
+LIMIT / 0 FAIL**, production builds clean.
+
+## Deferred (needs a session with live, observable validation)
+
+- **Real event capture (V4.1):** Win32 sampling (foreground process name, CPU/mem, battery,
+  idle) with debounce feeding `DesktopEvent`s. Not written — unobservable unattended.
+- **Wiring:** calling `Decide` from Capri's tick loop; rendering `Expression`/`Comment` via the
+  existing bubble + expression path; optional TTS via `/api/voice/synthesize`; asking SILVIA to
+  phrase a `Comment`/`OfferInvestigate` from `FactContext`. Includes: no overlap with a live
+  conversation reply, no simultaneous audio, immediate mute/dismiss, recovery to idle, and
+  backend-unavailable fallback. These are GUI/audio/behavioural and must be observed live — not
+  claimed here.
+- **MAINFRAME controls** (§6) for the settings above.
 
 ## 2. Design (for safe implementation)
 
