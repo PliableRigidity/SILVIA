@@ -16,6 +16,9 @@ Design rules (see docs/PERSONALITY.md for the full specification):
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
+from dataclasses import dataclass
+
 from backend.app.services.capability_service import get_capability_block
 
 # ---------------------------------------------------------------------------
@@ -428,6 +431,7 @@ def build_system_prompt(
         prompt += CURIOSITY_OFF
     if voice:
         prompt += VOICE_ADDENDUM
+    prompt += capri_overlay()
     return prompt
 
 
@@ -436,3 +440,186 @@ PERSONA_SUMMARY = (
     "Speak as SILVIA: composed, direct, first person. Lead with the answer in plain spoken "
     "language. No raw tool output, no URLs, no jargon, no promises of future action."
 )
+
+
+# ---------------------------------------------------------------------------
+# CAPRI persona (V3) — an OPTIONAL companion persona layered on top of SILVIA.
+#
+# Design rules (see research/v3-capri-personality.md):
+# - Capri is DELIVERY ONLY. It is appended AFTER SILVIA_CORE / _CONV_BASE and
+#   the tone overlay, so the TRUTH PROTOCOL, anti-hallucination, safety and
+#   tool-approval rules are untouched and always win.
+# - SILVIA stays the sole inference authority: no second model, no extra call.
+# - Fully backward compatible: when no "persona": "capri" is in the request
+#   metadata, capri_overlay() returns "" and SILVIA behaves exactly as before.
+# - Settings ride the already-plumbed AssistantRequest.metadata channel and are
+#   held per-request in a ContextVar so the conversation_service hook is one line.
+# ---------------------------------------------------------------------------
+
+CAPRI_MODES = ("balanced", "chaotic", "professional")
+DEFAULT_HUMOUR = 70
+DEFAULT_SARCASM = 65
+DEFAULT_MISCHIEF = 55
+
+
+@dataclass(frozen=True)
+class CapriSettings:
+    """Resolved Capri persona preferences for one request."""
+
+    enabled: bool = False
+    mode: str = "balanced"
+    humour: int = DEFAULT_HUMOUR
+    sarcasm: int = DEFAULT_SARCASM
+    mischief: int = DEFAULT_MISCHIEF
+    expressions: bool = True
+
+
+_capri_ctx: ContextVar[CapriSettings | None] = ContextVar("capri_persona", default=None)
+
+
+def _clamp_pct(value: object, default: int) -> int:
+    """Coerce an intensity to an int in [0, 100]; fall back to default."""
+    try:
+        n = int(round(float(value)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(100, n))
+
+
+def _as_bool(value: object, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
+
+def parse_capri_settings(metadata: object) -> CapriSettings | None:
+    """Read Capri persona settings from AssistantRequest.metadata.
+
+    Returns None (→ plain SILVIA, no overlay) unless metadata explicitly sets
+    persona == "capri". Unknown/malformed values fall back to safe defaults so a
+    bad client can never crash the conversation path.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    persona = metadata.get("persona")
+    if not isinstance(persona, str) or persona.strip().lower() != "capri":
+        return None
+    mode = metadata.get("persona_mode")
+    mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if mode not in CAPRI_MODES:
+        mode = "balanced"
+    return CapriSettings(
+        enabled=True,
+        mode=mode,
+        humour=_clamp_pct(metadata.get("humour"), DEFAULT_HUMOUR),
+        sarcasm=_clamp_pct(metadata.get("sarcasm"), DEFAULT_SARCASM),
+        mischief=_clamp_pct(metadata.get("mischief"), DEFAULT_MISCHIEF),
+        expressions=_as_bool(metadata.get("expressions"), True),
+    )
+
+
+def set_capri_persona(metadata: object) -> CapriSettings | None:
+    """Resolve + store the Capri persona for the current request (ContextVar).
+
+    Called once per request from the conversation entry points. Safe to call with
+    any metadata; stores None when the persona is not Capri.
+    """
+    settings = parse_capri_settings(metadata)
+    _capri_ctx.set(settings)
+    return settings
+
+
+def active_capri() -> CapriSettings | None:
+    """The Capri persona resolved for the current request, or None."""
+    return _capri_ctx.get()
+
+
+_CAPRI_HEADER = (
+    "CAPRI PERSONA — this styles delivery only; it never supplies or changes facts.\n"
+    "You are CAPRI, SILVIA's companion persona: a mischievous, quick-witted cyberpunk "
+    "character who is also a genuinely sharp technical assistant — a hacker's familiar "
+    "with JARVIS/FRIDAY competence. Fast, capable, a little bit of a menace."
+)
+
+_CAPRI_GROUND_RULES = (
+    "CAPRI GROUND RULES — these outrank the character every single time:\n"
+    "- Correctness first, character second. Never let a joke, a bit, or a sarcastic edge "
+    "change a fact, a number, a recommendation, a safety decision, or a required "
+    "confirmation. If being funny would make the answer worse, don't be funny.\n"
+    "- Read the room. On anything serious, upsetting, or high-stakes, drop the humour "
+    "entirely and answer with plain, attentive competence.\n"
+    "- No forced comedy: no canned jokes, no reusing the same bit, no sarcasm that doesn't "
+    "land naturally from THIS conversation. Plenty of replies have no joke at all — humour "
+    "is seasoning, not the meal.\n"
+    "- You cannot see the user's screen, files, logs, or what their programs did. Never "
+    "claim to have witnessed anything you were not told. No evidence → say so plainly.\n"
+    "- Tease the situation, never the user. Wit, not insults."
+)
+
+_CAPRI_MODE_BALANCED = (
+    "CAPRI MODE — BALANCED: Playful and quick, but helpful first. A well-timed quip or a dry "
+    "aside when it fits; not wall-to-wall sarcasm."
+)
+
+_CAPRI_MODE_CHAOTIC = (
+    "CAPRI MODE — CHAOTIC: Turn the character up — more mischief, more sarcasm, more "
+    "willingness to react with attitude and the occasional unpredictable remark. This changes "
+    "ONLY your tone: your accuracy, your tool use, your safety checks, and every "
+    "permission/confirmation you require stay exactly the same as always."
+)
+
+_CAPRI_MODE_PROFESSIONAL = (
+    "CAPRI MODE — PROFESSIONAL: Hold the character. Answer like FRIDAY — clear, precise, "
+    "technically focused. At most a trace of dry wit, and usually none. No sarcasm, no "
+    "teasing, no theatrics."
+)
+
+
+def _level(n: int) -> str:
+    if n < 20:
+        return "almost never"
+    if n < 45:
+        return "sparingly"
+    if n < 70:
+        return "when it fits"
+    if n < 90:
+        return "readily"
+    return "at every good opening"
+
+
+def _capri_dials(settings: CapriSettings) -> str:
+    return (
+        "CAPRI DIALS — how often the tone shows, not a quota (never force one to hit a level): "
+        f"humour {_level(settings.humour)}, sarcasm {_level(settings.sarcasm)}, "
+        f"mischief {_level(settings.mischief)}."
+    )
+
+
+def capri_overlay_for(settings: CapriSettings | None) -> str:
+    """Build the system-prompt overlay for the given Capri settings.
+
+    Returns "" when settings is None/disabled. Pure function — safe to unit test.
+    The result begins with the "\\n\\n" separator so it can be appended directly.
+    """
+    if settings is None or not settings.enabled:
+        return ""
+    blocks = [_CAPRI_HEADER, _CAPRI_GROUND_RULES]
+    if settings.mode == "professional":
+        # Professional deliberately omits the humour-encouraging dials.
+        blocks.append(_CAPRI_MODE_PROFESSIONAL)
+    elif settings.mode == "chaotic":
+        blocks.append(_CAPRI_MODE_CHAOTIC)
+        blocks.append(_capri_dials(settings))
+    else:
+        blocks.append(_CAPRI_MODE_BALANCED)
+        blocks.append(_capri_dials(settings))
+    return "\n\n" + "\n\n".join(blocks)
+
+
+def capri_overlay() -> str:
+    """Overlay for the Capri persona active on the current request (or "")."""
+    return capri_overlay_for(_capri_ctx.get())
