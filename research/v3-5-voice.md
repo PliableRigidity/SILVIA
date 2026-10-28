@@ -199,3 +199,28 @@ fix; `.env`-only start (no transient env vars) selects VoiceStudio + demo0001. T
 voicestudio **20/20** (incl. two `_recheck_tts` race tests), voice frontend **12/12** (incl. the
 new 503/timeout distinctions), regression green (awareness 15, behaviour 14, transport 10, smoke
 93/2/0). Commits below; `.env` is local/gitignored; WIP + V3 hook untouched; nothing pushed.
+
+## 12. V3.5.2 — spoken replies cut off mid-answer (synthesis-side truncation)
+
+**Symptom:** audio stopped after the 2nd sentence (e.g. "…heist with a twist!") while the
+bubble showed the whole reply.
+
+**Diagnosis — truncation was in SYNTHESIS, not playback (evidence):** the same 148-char reply
+through **direct** VoiceStudio `/generate` = **8.93 s** (complete), but through SILVIA
+`/api/voice/synthesize` = **4.05 s** — the same length as its first two sentences alone. Cause:
+`speech_sanitizer.sanitize_for_speech(text, max_sentences=2)` **always truncated to the first
+2 sentences** (plus a 200-char cap) — a guard written for slow local TTS. VoiceStudio is fast
+and chunks internally, so the cap only mangled the reply. The WAV played by Capri was correct
+and complete for the (truncated) text it was given — so playback was never at fault.
+
+**Fix:** `sanitize_for_speech` keeps all its markdown/URL/code cleaning, but the sentence and
+char limits are now parameters (`max_sentences<=0` / `max_chars<=0` disable them). The caps'
+**default stays 2 sentences** for the ~20 browser `speech_text` callers (unchanged), while
+`voice_service.synthesize()` passes `VOICE_MAX_SENTENCES` (default **0 = whole reply**) and
+`VOICE_TTS_MAX_CHARS` (default **2000**, a safety net). No arbitrary timers; playback untouched.
+
+**Verified:** `/api/voice/synthesize` for the full reply now returns **8.92 s** (was 4.05 s),
+matching direct `/generate`. Tests: `test_speech_sanitizer.py` **5/5** (default still caps to 2;
+`max_sentences=0` keeps all 3 sentences; char cap is a disablable safety net; cleaning always
+runs), voicestudio 20/20. Backend-only change (`speech_sanitizer.py`, `voice_service.py`,
+`config.py`) — no Capri rebuild needed; WIP + hook untouched; nothing pushed.

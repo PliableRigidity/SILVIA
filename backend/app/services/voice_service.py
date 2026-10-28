@@ -24,6 +24,8 @@ from backend.config import (
     VOICESTUDIO_PROFILE,
     VOICESTUDIO_TIMEOUT,
     VOICESTUDIO_VOICE,
+    VOICE_MAX_SENTENCES,
+    VOICE_TTS_MAX_CHARS,
     WHISPER_MODEL_SIZE,
 )
 from backend.voice.implementations.piper_tts import PiperTTS
@@ -337,7 +339,9 @@ class VoiceService:
             ok, note = self._recheck_tts()   # startup latch may be stale; re-check the same provider
             if not ok:
                 raise RuntimeError(note)
-        spoken_text = sanitize_for_speech(text)
+        # Speak the WHOLE reply (0 = no sentence cap); keep a generous char safety net.
+        # The old 2-sentence default truncated Capri's spoken replies mid-answer.
+        spoken_text = sanitize_for_speech(text, max_sentences=VOICE_MAX_SENTENCES, max_chars=VOICE_TTS_MAX_CHARS)
         if not spoken_text:
             raise RuntimeError("No speakable text produced for synthesis")
         self.update(VoiceStateUpdate(speaking=True))

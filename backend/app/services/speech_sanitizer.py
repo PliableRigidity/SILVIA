@@ -15,11 +15,14 @@ _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 VOICE_MAX_CHARS = 200
 
 
-def sanitize_for_speech(text: str, max_sentences: int = 2) -> str:
-    """Convert assistant text into short, natural spoken language.
+def sanitize_for_speech(text: str, max_sentences: int = 2, max_chars: int = VOICE_MAX_CHARS) -> str:
+    """Convert assistant text into clean, natural spoken language.
 
-    max_sentences: hard cap on number of sentences (default 2).
-    Keep it low — TTS synthesis time scales linearly with text length.
+    max_sentences: cap on number of sentences; <= 0 means NO sentence cap (speak the
+      whole reply). Historically defaulted to 2 for slow local TTS — callers that can
+      synthesize full replies (e.g. VoiceStudio via /api/voice/synthesize) pass 0.
+    max_chars: hard character cap as a safety net; <= 0 means no char cap.
+    The markdown/URL/code/JSON cleaning below always runs regardless of the caps.
     """
     if not text:
         return ""
@@ -38,16 +41,17 @@ def sanitize_for_speech(text: str, max_sentences: int = 2) -> str:
     cleaned = cleaned.replace("\n", " ")
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip(" ,;")
 
-    # Always truncate to first N sentences — never send walls of text to TTS
-    sentences = _SENTENCE_RE.split(cleaned)
-    if len(sentences) > max_sentences:
-        cleaned = " ".join(sentences[:max_sentences]).strip()
-        if not cleaned.endswith((".", "!", "?")):
-            cleaned += "."
+    # Optional sentence cap (<= 0 disables it, so the full reply is spoken).
+    if max_sentences and max_sentences > 0:
+        sentences = _SENTENCE_RE.split(cleaned)
+        if len(sentences) > max_sentences:
+            cleaned = " ".join(sentences[:max_sentences]).strip()
+            if not cleaned.endswith((".", "!", "?")):
+                cleaned += "."
 
-    # Hard char cap — safety net for single very long sentences
-    if len(cleaned) > VOICE_MAX_CHARS:
-        cut = cleaned[:VOICE_MAX_CHARS].rsplit(" ", 1)[0].strip()
+    # Optional hard char cap — safety net against pathological input (<= 0 disables).
+    if max_chars and max_chars > 0 and len(cleaned) > max_chars:
+        cut = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
         if not cut.endswith((".", "!", "?")):
             cut += "."
         cleaned = cut

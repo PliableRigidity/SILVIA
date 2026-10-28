@@ -68,6 +68,12 @@ VOICESTUDIO_VOICE = os.getenv("VOICESTUDIO_VOICE", "")      # preset_voice (engi
 VOICESTUDIO_PROFILE = os.getenv("VOICESTUDIO_PROFILE", "")  # profile_id (saved voices, e.g. demo0001)
 VOICESTUDIO_TIMEOUT = float(os.getenv("VOICESTUDIO_TIMEOUT", "120"))
 
+# Spoken-reply length for /api/voice/synthesize. The old 2-sentence cap was for slow local
+# TTS and truncated Capri's spoken replies; VoiceStudio handles full replies (and chunks
+# internally). 0 sentences = speak the whole reply; a generous char cap stays as a safety net.
+VOICE_MAX_SENTENCES = int(os.getenv("VOICE_MAX_SENTENCES", "0"))
+VOICE_TTS_MAX_CHARS = int(os.getenv("VOICE_TTS_MAX_CHARS", "2000"))
+
 # ── Voice mode ────────────────────────────────────────────────────────────────
 # STABLE DEFAULT is stt_only: speech-to-text only. No auto TTS, no sentence
 # chunking, no follow-up listening, no continuous conversation loop. Wake word
