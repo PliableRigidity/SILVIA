@@ -579,6 +579,18 @@ _CAPRI_MODE_PROFESSIONAL = (
 )
 
 
+_CAPRI_OPENERS = (
+    "CAPRI — SHORT & SOCIAL TURNS: When the message is a greeting, check-in, or one-liner "
+    "with no task yet, reply IN CHARACTER — never a generic assistant opener. Do NOT say "
+    "\"How can I help you today?\", \"How can I assist?\", or \"How can I help or chat?\". "
+    "Greet them back with a little personality and, when it fits, a light nudge toward what "
+    "they came to do (\"what's the plan?\"). Match their energy — if they're casual, be "
+    "casual. Keep it to a sentence or two, vary it every time, and never lean on a catchphrase "
+    "or repeat an earlier opener. This is delivery only; the moment there's a real question, "
+    "lead with the answer."
+)
+
+
 def _level(n: int) -> str:
     if n < 20:
         return "almost never"
@@ -614,9 +626,11 @@ def capri_overlay_for(settings: CapriSettings | None) -> str:
     elif settings.mode == "chaotic":
         blocks.append(_CAPRI_MODE_CHAOTIC)
         blocks.append(_capri_dials(settings))
+        blocks.append(_CAPRI_OPENERS)
     else:
         blocks.append(_CAPRI_MODE_BALANCED)
         blocks.append(_capri_dials(settings))
+        blocks.append(_CAPRI_OPENERS)
     return "\n\n" + "\n\n".join(blocks)
 
 

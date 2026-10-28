@@ -65,6 +65,31 @@ def test_build_system_prompt_adds_capri_when_active():
     assert prompt.index("TRUTH PROTOCOL") < prompt.index("CAPRI PERSONA")
 
 
+def test_persona_instructions_reach_the_final_prompt_for_a_greeting():
+    """Proof the persona actually lands in the prompt a greeting would be answered with
+    (not merely that the module exists): the exact hook the conversation path runs
+    (set_capri_persona from metadata) + the exact assembly (build_system_prompt)."""
+    set_capri_persona({"persona": "capri", "persona_mode": "balanced"})
+    prompt = build_system_prompt("hello choom")
+    # The character, the ground rules, and the new short/greeting directive are all present.
+    assert "You are CAPRI" in prompt
+    assert "Correctness first, character second" in prompt
+    assert "SHORT & SOCIAL TURNS" in prompt
+    # It explicitly forbids the exact generic opener the user saw.
+    assert "How can I help you today?" in prompt  # (named as a thing NOT to say)
+    assert "IN CHARACTER" in prompt
+
+
+def test_greeting_directive_scopes_to_balanced_and_chaotic_only():
+    for mode in ("balanced", "chaotic"):
+        set_capri_persona({"persona": "capri", "persona_mode": mode})
+        assert "SHORT & SOCIAL TURNS" in build_system_prompt("hey")
+    set_capri_persona({"persona": "capri", "persona_mode": "professional"})
+    pro = build_system_prompt("hey")
+    assert "CAPRI PERSONA" in pro
+    assert "SHORT & SOCIAL TURNS" not in pro  # professional stays plain
+
+
 # --------------------------------------------------------------------------- #
 # Defaults and parsing
 # --------------------------------------------------------------------------- #
