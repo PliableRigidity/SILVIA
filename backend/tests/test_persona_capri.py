@@ -19,6 +19,11 @@ from backend.app.services.persona import (
     parse_capri_settings,
     set_capri_persona,
     active_capri,
+    capri_conv_base,
+    capri_conv_examples,
+    CAPRI_CONV_BASE,
+    _CONV_BASE,
+    _CONV_EXAMPLES,
 )
 
 
@@ -63,6 +68,40 @@ def test_build_system_prompt_adds_capri_when_active():
     # Safety/truth core is still present and comes before the persona overlay.
     assert "TRUTH PROTOCOL" in prompt
     assert prompt.index("TRUTH PROTOCOL") < prompt.index("CAPRI PERSONA")
+
+
+def test_capri_conv_base_swaps_identity_but_keeps_safety():
+    # No persona → the plain SILVIA base is used unchanged.
+    set_capri_persona(None)
+    assert capri_conv_base(_CONV_BASE) == _CONV_BASE
+    # Balanced persona → Capri identity base, but the TRUTH/grounding rules are preserved.
+    set_capri_persona({"persona": "capri", "persona_mode": "balanced"})
+    base = capri_conv_base(_CONV_BASE)
+    assert base == CAPRI_CONV_BASE
+    assert "You are Capri" in base
+    assert "TRUTH RULE" in base          # safety/anti-hallucination carried over verbatim
+    assert "Never invent system status" in base
+    # Professional mode keeps the concise default base (modes stay distinct).
+    set_capri_persona({"persona": "capri", "persona_mode": "professional"})
+    assert capri_conv_base(_CONV_BASE) == _CONV_BASE
+    set_capri_persona(None)
+
+
+def test_capri_conv_examples_replace_generic_social_fewshots():
+    set_capri_persona(None)
+    assert capri_conv_examples("social", _CONV_EXAMPLES["social"]) == _CONV_EXAMPLES["social"]
+    # The generic social few-shots literally teach "Doing alright."; Capri's must not.
+    generic = " ".join(m["content"] for m in _CONV_EXAMPLES["social"])
+    assert "Doing alright" in generic
+    set_capri_persona({"persona": "capri", "persona_mode": "balanced"})
+    capri = capri_conv_examples("social", _CONV_EXAMPLES["social"])
+    assert capri != _CONV_EXAMPLES["social"]
+    joined = " ".join(m["content"] for m in capri)
+    assert "Doing alright" not in joined
+    # Professional falls back to the default few-shots.
+    set_capri_persona({"persona": "capri", "persona_mode": "professional"})
+    assert capri_conv_examples("social", _CONV_EXAMPLES["social"]) == _CONV_EXAMPLES["social"]
+    set_capri_persona(None)
 
 
 def test_persona_instructions_reach_the_final_prompt_for_a_greeting():

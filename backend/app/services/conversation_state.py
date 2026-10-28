@@ -385,7 +385,7 @@ def detect_opener(query: str) -> str | None:
     return None
 
 
-def route_social(query: str) -> tuple[str | None, str | None]:
+def route_social(query: str, allow_quick: bool = True) -> tuple[str | None, str | None]:
     """Social Conversation Engine — single entry point for intent routing.
 
     Returns ``(quick_reply, goal)`` where:
@@ -403,10 +403,13 @@ def route_social(query: str) -> tuple[str | None, str | None]:
     """
     text = query.strip()
 
-    # 1. Deterministic response — greetings, banter, reactions
-    quick = quick_social_reply(text)
-    if quick is not None:
-        return quick, None
+    # 1. Deterministic response — greetings, banter, reactions.
+    # Skipped when allow_quick is False (e.g. the Capri persona is active) so these
+    # turns reach the LLM character path instead of a hardcoded generic reply.
+    if allow_quick:
+        quick = quick_social_reply(text)
+        if quick is not None:
+            return quick, None
 
     # 2. Opener detection — recognizes conversational intent patterns
     goal = detect_opener(text)
