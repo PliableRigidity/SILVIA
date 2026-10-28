@@ -58,7 +58,14 @@ PIPER_USE_CUDA = os.getenv("PIPER_USE_CUDA", "false").lower() == "true"
 
 # Voice provider selection
 STT_PROVIDER = os.getenv("STT_PROVIDER", "speaches")  # speaches | whisper
-TTS_PROVIDER = os.getenv("TTS_PROVIDER", "speaches")  # speaches | piper
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "speaches")  # speaches | piper | voicestudio
+
+# VoiceStudio TTS (local HTTP API; AGPL — integrated via HTTP only, not vendored).
+# Default engine/voice empty = let the VoiceStudio server pick its defaults.
+VOICESTUDIO_BASE_URL = os.getenv("VOICESTUDIO_BASE_URL", "http://127.0.0.1:3900")
+VOICESTUDIO_ENGINE = os.getenv("VOICESTUDIO_ENGINE", "")
+VOICESTUDIO_VOICE = os.getenv("VOICESTUDIO_VOICE", "")
+VOICESTUDIO_TIMEOUT = float(os.getenv("VOICESTUDIO_TIMEOUT", "120"))
 
 # ── Voice mode ────────────────────────────────────────────────────────────────
 # STABLE DEFAULT is stt_only: speech-to-text only. No auto TTS, no sentence

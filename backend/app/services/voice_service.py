@@ -19,11 +19,16 @@ from backend.config import (
     SPEACHES_TTS_VOICE,
     STT_PROVIDER,
     TTS_PROVIDER,
+    VOICESTUDIO_BASE_URL,
+    VOICESTUDIO_ENGINE,
+    VOICESTUDIO_TIMEOUT,
+    VOICESTUDIO_VOICE,
     WHISPER_MODEL_SIZE,
 )
 from backend.voice.implementations.piper_tts import PiperTTS
 from backend.voice.implementations.speaches_stt import SpeachesSTT
 from backend.voice.implementations.speaches_tts import SpeachesTTS
+from backend.voice.implementations.voicestudio_tts import VoiceStudioTTS
 from backend.voice.implementations.whisper_stt import WhisperSTT
 from backend.voice.pipeline import VoicePipeline
 
@@ -56,6 +61,21 @@ def _check_piper_model(model_path: str) -> tuple[bool, str]:
 
 
 # ── Speaches availability check ───────────────────────────────────────────────
+
+def _voicestudio_diag() -> dict:
+    """Readiness snapshot for the VoiceStudio TTS backend (diagnostics only)."""
+    ready, msg = VoiceStudioTTS(
+        base_url=VOICESTUDIO_BASE_URL, engine=VOICESTUDIO_ENGINE, voice=VOICESTUDIO_VOICE
+    ).health()
+    return {
+        "selected": True,
+        "base_url": VOICESTUDIO_BASE_URL,
+        "engine": VOICESTUDIO_ENGINE or "(server default)",
+        "voice": VOICESTUDIO_VOICE or "(engine default)",
+        "ready": ready,
+        "status": msg,
+    }
+
 
 def _check_speaches(url: str) -> tuple[bool, str]:
     """Verify Speaches is actually running at the given URL.
@@ -149,7 +169,26 @@ class VoiceService:
         # ── TTS provider selection ───────────────────────────────────────────
         use_speaches_tts = TTS_PROVIDER == "speaches" and speaches_reachable
 
-        if use_speaches_tts:
+        if TTS_PROVIDER == "voicestudio":
+            # VoiceStudio local HTTP TTS. No silent fallback to Piper: if it is down,
+            # TTS is reported unavailable with a clear note (and per-request failures
+            # surface as errors), so the user always knows which engine answered.
+            tts = VoiceStudioTTS(
+                base_url=VOICESTUDIO_BASE_URL,
+                engine=VOICESTUDIO_ENGINE,
+                voice=VOICESTUDIO_VOICE,
+                timeout=VOICESTUDIO_TIMEOUT,
+            )
+            vs_ok, vs_msg = tts.health()
+            tts_ok = vs_ok
+            tts_label = f"VoiceStudio ({VOICESTUDIO_BASE_URL})"
+            if vs_ok:
+                notes.append(f"TTS: VoiceStudio @ {VOICESTUDIO_BASE_URL}")
+                logger.info("Voice TTS: VoiceStudio — %s", VOICESTUDIO_BASE_URL)
+            else:
+                notes.append(f"TTS: VoiceStudio selected but unavailable — {vs_msg}")
+                logger.warning("Voice TTS: VoiceStudio unavailable — %s", vs_msg)
+        elif use_speaches_tts:
             tts = SpeachesTTS(
                 base_url=SPEACHES_BASE_URL,
                 api_key=SPEACHES_API_KEY,
@@ -333,9 +372,14 @@ class VoiceService:
                 "local_piper_model_exists": piper_model_ok,
                 "local_piper_detail": piper_model_msg if not piper_model_ok else (piper_bin_msg if not piper_bin_ok else "ok"),
             },
+            "voicestudio": _voicestudio_diag() if TTS_PROVIDER == "voicestudio" else {
+                "selected": False,
+                "base_url": VOICESTUDIO_BASE_URL,
+            },
             "config": {
                 "STT_PROVIDER": STT_PROVIDER,
                 "TTS_PROVIDER": TTS_PROVIDER,
+                "VOICESTUDIO_BASE_URL": VOICESTUDIO_BASE_URL,
                 "SPEACHES_BASE_URL": SPEACHES_BASE_URL or "(not set)",
                 "SPEACHES_TRANSCRIBE_ENDPOINT": SPEACHES_TRANSCRIBE_ENDPOINT,
                 "SPEACHES_STT_MODEL": SPEACHES_STT_MODEL,
