@@ -210,8 +210,8 @@ def quick_social_reply(query: str) -> str | None:
 _SOCIAL_FULL = re.compile(
     r"^(?:(?:"
     r"yo+|hey+|hi+|hello+|heya|hiya|howdy|sup|wass?up|whaddup|"
-    r"what(?:’|’)?s?\s*up|what(?:’|’)?s\s+(?:good|new|happening|going on)|"
-    r"how(?:’|’)?s it going|how are you(?: doing)?|how(?:’|’)?s (?:everything|life|things)|"
+    r"what(?:['’])?s?\s*up|what(?:['’])?s\s+(?:good|new|happening|going on)|"
+    r"how(?:['’])?s it going|how are you(?: doing)?|how(?:['’])?s (?:everything|life|things)|"
     r"good\s+(?:morning|afternoon|evening|night)|morning|evening|gm|gn|"
     r"greetings|long time no see|you (?:there|up|awake|alive)|"
     r"silvia|there|man|dude|bro+|bruh+|fam|gang+|guys|everyone|all|"

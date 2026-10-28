@@ -84,10 +84,8 @@ left as an optional future comparison (needs approval for any download).
 
 ## 7. Known limitations / remaining issues
 
-- **`what up` misroute (pre-existing, NOT persona):** a memory fast-path intercepts "what up"
-  *before* the social engine and returns "No memories found…". It predates this work and is
-  independent of the persona pipeline (present with persona off too). Flagged for a separate
-  fix; not touched here to avoid the orchestration WIP.
+- **`what up` misroute — NOW FIXED (see §11).** (Was: a memory fast-path intercepted "what up"
+  before the social engine.)
 - **Subjective quality is human-judged.** The unit tests prove the persona assets reach the
   final prompt and that the generic "Doing alright" few-shots are replaced — they do **not**
   prove the character "feels" right. That's the user's call on the live build.
@@ -120,3 +118,47 @@ left as an optional future comparison (needs approval for any download).
   selectors (it extends the uncommitted V3 persona hook — the owner commits both together).
 
 Orchestration WIP and the V3 hook untouched; installed Capri untouched; nothing pushed.
+
+## 11. Routing fix — casual greetings vs explicit memory intent
+
+**Reported:** `what up` sometimes returned "No memories found. Use 'record decision: …'".
+
+**Traced path:** Capri → `/api/chat` → `conversation_service.handle()` → **Engineering Memory
+fast-path** (`planner._regex_memory`, runs *before* the social engine) → `get_project_memory`
+→ `_handle_get_memory` → empty → that message.
+
+**Root cause (general, not "what up"-specific):** `planner._MEM_SHOW_RE` made BOTH the memory
+type and the "memory" keyword optional:
+`^(?:show|list|display|get|what…)\s+ (type)? (memory-phrase)? (?P<project>[\w-]{2,30})$`.
+So `what up`, `show X`, `get X`, `list X` all matched as "show memory for project X". A second
+issue: `conversation_state._SOCIAL_FULL` used only curly apostrophes, so straight-quote
+`what's up` wasn't recognised as social (the quick-map caught it, but the persona path skips that).
+
+**Fix:**
+- `planner._MEM_SHOW_RE` now requires a memory **type** OR an explicit **memory** keyword (two
+  explicit branches), so a bare verb+word no longer routes to memory. `_MEM_RECORD_RE` also
+  accepts `remember` + an optional determiner (`remember this decision: …` now records).
+- `conversation_state._SOCIAL_FULL` apostrophe classes accept straight `'` and curly `’`.
+
+**Before → after (live, Capri persona):**
+
+| input | before | after |
+|---|---|---|
+| what up | "No memories found. Use 'record decision: …'" | "What up, choom? Got a nova on your horizon…" |
+| what's up | (quick canned / unrouted) | "Not much… What's up, choom?" |
+| hey / hello choom / how are you | social | social (unchanged) |
+| record lesson: … | recorded | recorded (unchanged) |
+| remember this decision: … | → conversation (not saved) | **Decision recorded** |
+| show my memories | memory list | memory list (unchanged) |
+| what did I ask you to remember? | memory-list error | honest recall answer |
+| what is 17 times 23 | 391 | 391 |
+
+**Tests:** `backend/tests/test_memory_routing.py` — greetings never hit `_regex_memory`; explicit
+memory commands still route to the right tool; greetings resolve to the social goal (persona
+path); straight/curly `what's up` both social. Passes in the working tree.
+
+**Commit boundaries (strict):** the apostrophe fix (`conversation_state.py`) + the tests are
+committable and isolated. The `planner.py` regex fix shares a file with the orchestration WIP,
+so — like the persona hook/wiring — it is **left uncommitted** (the owner commits it with the
+WIP bundle); it is live in the working tree and the tests cover it. Nothing in the WIP was
+altered beyond the two memory regexes; `conversation_service.py` was not changed this pass.
