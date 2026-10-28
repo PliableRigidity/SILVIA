@@ -308,10 +308,35 @@ class VoiceService:
             diagnostics=result.get("diagnostics"),
         )
 
+    def _recheck_tts(self) -> tuple[bool, str]:
+        """Re-evaluate the configured TTS provider's readiness live.
+
+        `tts_available` is latched once at startup, but an external provider (notably
+        VoiceStudio) may finish loading AFTER SILVIA starts — a startup race that would
+        otherwise leave TTS permanently refused. This re-checks the SAME configured
+        provider (never a silent fallback) and unlatches it if it is ready now.
+        """
+        provider = self._pipeline.tts_provider
+        if hasattr(provider, "health"):          # VoiceStudio
+            ok, note = provider.health()
+        elif isinstance(provider, PiperTTS):
+            bin_ok, _bin = _check_piper_binary()
+            mdl_ok, mdl_msg = _check_piper_model(PIPER_MODEL_PATH)
+            ok, note = (bin_ok and mdl_ok), (mdl_msg if not mdl_ok else "Piper not on PATH" if not bin_ok else "ok")
+        else:                                    # Speaches (or anything else)
+            ok, note = _check_speaches(SPEACHES_BASE_URL)
+        if ok:
+            data = self._status.model_dump()
+            data["tts_available"] = True
+            data["available"] = True
+            self._status = VoiceStatus(**data)
+        return ok, note
+
     async def synthesize(self, text: str) -> bytes:
         if not self._status.tts_available:
-            note = next((n for n in self._status.notes if "TTS" in n), "TTS unavailable")
-            raise RuntimeError(note)
+            ok, note = self._recheck_tts()   # startup latch may be stale; re-check the same provider
+            if not ok:
+                raise RuntimeError(note)
         spoken_text = sanitize_for_speech(text)
         if not spoken_text:
             raise RuntimeError("No speakable text produced for synthesis")

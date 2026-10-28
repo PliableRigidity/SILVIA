@@ -173,3 +173,46 @@ def test_health_unreachable():
 
     ready, msg = _tts(handler).health()
     assert not ready and "not reachable" in msg
+
+
+# ── startup-race latch fix (VoiceService._recheck_tts) ────────────────────────
+
+def _bare_service(tts_provider):
+    """A VoiceService with a stale tts_available=False latch and the given provider."""
+    from backend.app.services.voice_service import VoiceService
+    from backend.app.models.voice import VoiceStatus
+
+    svc = VoiceService.__new__(VoiceService)  # skip heavy __init__
+    svc._status = VoiceStatus(
+        available=False, stt_available=False, tts_available=False,
+        listening=False, speaking=False, stt_provider="x",
+        tts_provider="VoiceStudio", notes=["TTS: VoiceStudio unavailable"], speech_enabled=False,
+    )
+
+    class _Pipe:
+        pass
+    pipe = _Pipe()
+    pipe.tts_provider = tts_provider
+    svc._pipeline = pipe
+    return svc
+
+
+def test_recheck_unlatches_when_provider_became_ready():
+    class Ready:
+        def health(self):
+            return True, "VoiceStudio ready"
+    svc = _bare_service(Ready())
+    ok, _note = svc._recheck_tts()
+    assert ok is True
+    assert svc._status.tts_available is True  # stale startup latch cleared
+
+
+def test_recheck_stays_unavailable_with_specific_reason_when_not_ready():
+    class Down:
+        def health(self):
+            return False, "VoiceStudio is starting up (model loading)"
+    svc = _bare_service(Down())
+    ok, note = svc._recheck_tts()
+    assert ok is False
+    assert svc._status.tts_available is False
+    assert "starting up" in note  # specific reason, not a generic latch

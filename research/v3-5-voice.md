@@ -163,3 +163,39 @@ end-to-end response→speech, recovery after an unavailable backend).
 Scope kept: only the voice subsystem + Capri frontend touched; orchestration WIP and the
 uncommitted V3 `conversation_service.py` hook left intact; installed Capri untouched;
 nothing pushed or merged.
+
+## 11. V3.5.1 — "voice engine isn't ready" reliability fix
+
+**Symptom:** the VOICE **Test** button failed with "Synthesis failed: SILVIA's voice engine
+isn't ready yet," although VoiceStudio `/generate` (profile `demo0001`) worked directly.
+
+**Diagnosis (end-to-end, verified):** VoiceStudio `/health` = ok, SILVIA `/health` = ok,
+`configured_provider=voicestudio`, `voicestudio.ready=true` — **but `tts.available=False`**.
+The backend log showed the cause: at the SILVIA start in question VoiceStudio was **down**
+(`WinError 10061, connection refused`), so `tts_available` was latched `False` at startup and
+stayed stale after VoiceStudio came back up. It was **not** an env loss (voicestudio + demo0001
+were set) and **not** a WAV/playback issue (`/generate` returned valid WAV).
+
+**Root-cause fix (`voice_service.py`, committable):** `VoiceService.synthesize()` now
+re-checks the configured provider's readiness live (`_recheck_tts()`) when the startup latch
+says unavailable — `VoiceStudioTTS.health()` for VoiceStudio, the binary/model check for Piper,
+the reachability check for Speaches — and unlatches it if ready **now**. It re-checks the SAME
+configured provider only: **no silent fallback**.
+
+**Config persistence (`.env`, local — gitignored):** added `TTS_PROVIDER=voicestudio`,
+`VOICESTUDIO_BASE_URL=http://127.0.0.1:3900`, `VOICESTUDIO_PROFILE=demo0001` so VoiceStudio is
+the explicitly configured provider across restarts (previously it relied on transient env vars;
+a plain restart fell back to the `.env` default of Speaches→Piper). Piper/Speaches remain
+selectable by changing `TTS_PROVIDER`.
+
+**Error granularity (`SilviaVoice.cs`):** Capri now distinguishes, instead of one generic line —
+backend **unreachable** ("Can't reach SILVIA … is it running at <url>?"), **TTS not ready**
+(503, surfacing SILVIA's `detail`, e.g. "VoiceStudio is starting up (model loading)"),
+**synthesis timeout** ("took too long … engine may be cold"), and **invalid audio**
+("wasn't playable audio").
+
+**Validation:** `/api/voice/synthesize` with Capri's exact text → valid WAV (~2.5 s) after the
+fix; `.env`-only start (no transient env vars) selects VoiceStudio + demo0001. Tests:
+voicestudio **20/20** (incl. two `_recheck_tts` race tests), voice frontend **12/12** (incl. the
+new 503/timeout distinctions), regression green (awareness 15, behaviour 14, transport 10, smoke
+93/2/0). Commits below; `.env` is local/gitignored; WIP + V3 hook untouched; nothing pushed.
