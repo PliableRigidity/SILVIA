@@ -64,7 +64,8 @@ TTS_PROVIDER = os.getenv("TTS_PROVIDER", "speaches")  # speaches | piper | voice
 # Default engine/voice empty = let the VoiceStudio server pick its defaults.
 VOICESTUDIO_BASE_URL = os.getenv("VOICESTUDIO_BASE_URL", "http://127.0.0.1:3900")
 VOICESTUDIO_ENGINE = os.getenv("VOICESTUDIO_ENGINE", "")
-VOICESTUDIO_VOICE = os.getenv("VOICESTUDIO_VOICE", "")
+VOICESTUDIO_VOICE = os.getenv("VOICESTUDIO_VOICE", "")      # preset_voice (engines with presets)
+VOICESTUDIO_PROFILE = os.getenv("VOICESTUDIO_PROFILE", "")  # profile_id (saved voices, e.g. demo0001)
 VOICESTUDIO_TIMEOUT = float(os.getenv("VOICESTUDIO_TIMEOUT", "120"))
 
 # ── Voice mode ────────────────────────────────────────────────────────────────

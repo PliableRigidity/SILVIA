@@ -38,13 +38,15 @@ class VoiceStudioTTS(TTSProvider):
         base_url: str = "http://127.0.0.1:3900",
         engine: str = "",
         voice: str = "",
+        profile: str = "",
         timeout: float = 120.0,
         max_bytes: int = _MAX_AUDIO_BYTES,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._base_url = (base_url or "http://127.0.0.1:3900").rstrip("/")
         self._engine = engine or ""
-        self._voice = voice or ""
+        self._voice = voice or ""          # preset_voice (engines that expose presets)
+        self._profile = profile or ""      # profile_id (saved voices, e.g. the Demo Voice)
         self._timeout = timeout
         self._max_bytes = max_bytes
         self._transport = transport  # injectable for tests (httpx.MockTransport)
@@ -94,12 +96,15 @@ class VoiceStudioTTS(TTSProvider):
         form: dict[str, str] = {"text": text, "stream": "false"}
         if self._engine:
             form["engine"] = self._engine
-        if self._voice:
+        if self._profile:
+            form["profile_id"] = self._profile
+        elif self._voice:
             form["preset_voice"] = self._voice
 
         logger.info(
-            "VoiceStudio TTS: %d chars → %s/generate (engine=%s voice=%s)",
-            len(text), self._base_url, self._engine or "(default)", self._voice or "(default)",
+            "VoiceStudio TTS: %d chars → %s/generate (engine=%s profile=%s voice=%s)",
+            len(text), self._base_url, self._engine or "(default)",
+            self._profile or "(none)", self._voice or "(default)",
         )
 
         try:

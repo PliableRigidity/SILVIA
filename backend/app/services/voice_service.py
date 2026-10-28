@@ -21,6 +21,7 @@ from backend.config import (
     TTS_PROVIDER,
     VOICESTUDIO_BASE_URL,
     VOICESTUDIO_ENGINE,
+    VOICESTUDIO_PROFILE,
     VOICESTUDIO_TIMEOUT,
     VOICESTUDIO_VOICE,
     WHISPER_MODEL_SIZE,
@@ -65,12 +66,14 @@ def _check_piper_model(model_path: str) -> tuple[bool, str]:
 def _voicestudio_diag() -> dict:
     """Readiness snapshot for the VoiceStudio TTS backend (diagnostics only)."""
     ready, msg = VoiceStudioTTS(
-        base_url=VOICESTUDIO_BASE_URL, engine=VOICESTUDIO_ENGINE, voice=VOICESTUDIO_VOICE
+        base_url=VOICESTUDIO_BASE_URL, engine=VOICESTUDIO_ENGINE,
+        voice=VOICESTUDIO_VOICE, profile=VOICESTUDIO_PROFILE,
     ).health()
     return {
         "selected": True,
         "base_url": VOICESTUDIO_BASE_URL,
         "engine": VOICESTUDIO_ENGINE or "(server default)",
+        "profile": VOICESTUDIO_PROFILE or "(none)",
         "voice": VOICESTUDIO_VOICE or "(engine default)",
         "ready": ready,
         "status": msg,
@@ -177,6 +180,7 @@ class VoiceService:
                 base_url=VOICESTUDIO_BASE_URL,
                 engine=VOICESTUDIO_ENGINE,
                 voice=VOICESTUDIO_VOICE,
+                profile=VOICESTUDIO_PROFILE,
                 timeout=VOICESTUDIO_TIMEOUT,
             )
             vs_ok, vs_msg = tts.health()

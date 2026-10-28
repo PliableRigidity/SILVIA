@@ -41,6 +41,16 @@ def test_successful_synthesis_returns_wav():
     assert seen["stream"] == "false"
 
 
+def test_profile_id_selects_saved_voice():
+    def handler(request: httpx.Request) -> httpx.Response:
+        form = _form(request)
+        assert form["profile_id"] == "demo0001"
+        assert "preset_voice" not in form  # profile takes precedence over preset
+        return httpx.Response(200, content=WAV, headers={"content-type": "audio/wav"})
+
+    assert _tts(handler, profile="demo0001", voice="ignored")._synthesize_sync("hi") == WAV
+
+
 def test_defaults_omit_engine_and_voice():
     def handler(request: httpx.Request) -> httpx.Response:
         form = _form(request)
