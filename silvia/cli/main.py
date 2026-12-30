@@ -4,6 +4,8 @@ SILVIA CLI — main entry point.
 Usage:
   python -m silvia                     # Interactive chat
   python -m silvia chat                # Interactive chat (explicit)
+  python -m silvia serve               # Start all 3 model servers
+  python -m silvia serve --wait        # Start servers then poll until all online
   python -m silvia doctor              # Health check
   python -m silvia models list         # List configured models
   python -m silvia models status       # Check model availability
@@ -40,6 +42,26 @@ def build_parser() -> argparse.ArgumentParser:
     # chat
     chat_p = subs.add_parser("chat", help="Interactive chat session")
     chat_p.add_argument("--no-stream", action="store_true", help="Disable streaming output")
+
+    # serve
+    serve_p = subs.add_parser("serve", help="Start all 3 model servers in separate windows")
+    serve_p.add_argument(
+        "--wait", action="store_true",
+        help="After launching, poll until all servers are online (or timeout)",
+    )
+    serve_p.add_argument(
+        "--timeout", type=int, default=120,
+        help="Max seconds to wait for servers when --wait is used (default: 120)",
+    )
+    serve_p.add_argument(
+        "--skip-ornith", action="store_true", help="Skip PolyStrata/Ornith (port 8080)",
+    )
+    serve_p.add_argument(
+        "--skip-worker", action="store_true", help="Skip LFM2.5-8B worker (port 8081)",
+    )
+    serve_p.add_argument(
+        "--skip-router", action="store_true", help="Skip LFM2.5-350M router (port 8082)",
+    )
 
     # doctor
     subs.add_parser("doctor", help="Health check — verify models, tools and services")
@@ -99,6 +121,8 @@ def main() -> None:
     try:
         if command == "chat":
             asyncio.run(_cmd_chat(args))
+        elif command == "serve":
+            asyncio.run(_cmd_serve(args))
         elif command == "doctor":
             asyncio.run(_cmd_doctor())
         elif command == "models":
@@ -124,6 +148,100 @@ async def _cmd_chat(args) -> None:
     from silvia.cli.session import ChatSession
     session = ChatSession()
     await session.run()
+
+
+async def _cmd_serve(args) -> None:
+    import subprocess
+    import time
+    from pathlib import Path
+    from silvia.cli import display as d
+
+    scripts_dir = Path(__file__).parent.parent.parent / "scripts"
+
+    servers = []
+    if not getattr(args, "skip_ornith", False):
+        servers.append(("Ornith 1.5 35B  (PolyStrata)", "start_polystrata.bat", 8080))
+    if not getattr(args, "skip_worker", False):
+        servers.append(("LFM2.5-8B       (worker)    ", "start_worker.bat",     8081))
+    if not getattr(args, "skip_router", False):
+        servers.append(("LFM2.5-350M     (router CPU)", "start_router.bat",     8082))
+
+    if not servers:
+        d.warn("All servers skipped — nothing to start.")
+        return
+
+    d.section("Starting SILVIA Model Servers")
+
+    procs = []
+    for label, bat, port in servers:
+        bat_path = scripts_dir / bat
+        if not bat_path.exists():
+            d.error(f"Script not found: {bat_path}")
+            continue
+        d.status(f"[port {port}]  {label}")
+        try:
+            proc = subprocess.Popen(
+                ["cmd", "/k", str(bat_path)],
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+            procs.append((label, port, proc))
+        except Exception as e:
+            d.error(f"Failed to launch {bat}: {e}")
+
+    if not procs:
+        return
+
+    print()
+    d.info(f"{len(procs)} server window(s) opened.")
+
+    if not getattr(args, "wait", False):
+        d.info("Run 'python -m silvia doctor' to check when they're ready.")
+        d.info("(Pass --wait to poll automatically.)")
+        return
+
+    # ── Poll until all online or timeout ──────────────────────────────────────
+    from silvia.inference.model_manager import get_model_manager
+    from silvia.inference.model_registry import ModelRole
+
+    timeout = getattr(args, "timeout", 120)
+    poll_interval = 5
+    deadline = time.monotonic() + timeout
+
+    target_roles = set()
+    if not getattr(args, "skip_ornith", False):
+        target_roles.add(ModelRole.ORCHESTRATOR)
+    if not getattr(args, "skip_worker", False):
+        target_roles.add(ModelRole.WORKER)
+    if not getattr(args, "skip_router", False):
+        target_roles.add(ModelRole.ROUTER)
+
+    print()
+    d.info(f"Waiting up to {timeout}s for servers to become ready...")
+    mm = get_model_manager()
+
+    while time.monotonic() < deadline:
+        await asyncio.sleep(poll_interval)
+        availability = await mm.check_all()
+        online = {r for r in target_roles if availability.get(r, False)}
+        waiting = target_roles - online
+
+        status_parts = []
+        for role in target_roles:
+            ok = role in online
+            status_parts.append(f"{'OK' if ok else '--'} {role.value}")
+        d.status("  ".join(status_parts))
+
+        if not waiting:
+            print()
+            d.info("All servers online.")
+            return
+
+    # Timeout
+    print()
+    availability = await mm.check_all()
+    still_down = [r.value for r in target_roles if not availability.get(r, False)]
+    d.warn(f"Timed out after {timeout}s. Still offline: {', '.join(still_down)}")
+    d.info("Servers may still be loading (first run downloads models). Check the windows.")
 
 
 async def _cmd_doctor() -> None:
