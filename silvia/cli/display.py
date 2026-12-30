@@ -3,6 +3,14 @@ from __future__ import annotations
 
 import sys
 
+# Use ASCII separators when the terminal can't handle box-drawing chars
+_SEP = "-"
+try:
+    _SEP.encode(sys.stdout.encoding or "ascii")
+    _SEP = _SEP
+except (UnicodeEncodeError, LookupError):
+    pass
+
 # ANSI codes
 RESET   = "\033[0m"
 BOLD    = "\033[1m"
@@ -76,13 +84,13 @@ def response_end() -> None:
 def section(title: str) -> None:
     print()
     print(_ansi(BOLD, title))
-    print(_ansi(GRAY, "─" * len(title)))
+    print(_ansi(GRAY, _SEP * len(title)))
 
 
 def table(headers: list[str], rows: list[list[str]]) -> None:
     widths = [max(len(h), max((len(r[i]) for r in rows if i < len(r)), default=0)) for i, h in enumerate(headers)]
     header_line = "  ".join(h.ljust(w) for h, w in zip(headers, widths))
     print(_ansi(BOLD, header_line))
-    print(_ansi(GRAY, "  ".join("─" * w for w in widths)))
+    print(_ansi(GRAY, "  ".join(_SEP * w for w in widths)))
     for row in rows:
         print("  ".join((row[i] if i < len(row) else "").ljust(w) for i, w in enumerate(widths)))

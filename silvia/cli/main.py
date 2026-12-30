@@ -143,7 +143,7 @@ async def _cmd_doctor() -> None:
     for role in ModelRole:
         spec = reg.get(role)
         ok = availability.get(role, False)
-        status = "✓ online" if ok else "✗ offline"
+        status = "OK online" if ok else "XX offline"
         rows.append([role.value, spec.display_name, spec.base_url, status])
     d.table(["Role", "Model", "Endpoint", "Status"], rows)
 
@@ -197,7 +197,7 @@ async def _cmd_models(args) -> None:
         for role in ModelRole:
             spec = reg.get(role)
             ok = availability.get(role, False)
-            icon = "✓" if ok else "✗"
+            icon = "OK" if ok else "XX"
             print(f"  {icon} {role.value:15} {spec.display_name}")
     else:
         d.section("Configured Models")
@@ -287,7 +287,7 @@ async def _cmd_benchmark(args) -> None:
         print(f"  Avg time:  {result.avg_duration:.1f}s")
         print()
         for cat, info in result.by_category().items():
-            icon = "✓" if info["rate"] >= 0.8 else "✗"
+            icon = "OK" if info["rate"] >= 0.8 else "XX"
             print(f"  {icon} {cat}: {info['passed']}/{info['total']}")
         print()
         saved = cfg.BENCHMARK_RESULTS_DIR / f"bench_{result.run_id}.json"
@@ -305,7 +305,7 @@ async def _cmd_benchmark(args) -> None:
         for f in files:
             data = _json.loads(f.read_text())
             rate = data.get("success_rate", 0)
-            icon = "✓" if rate >= 0.8 else "·"
+            icon = "OK" if rate >= 0.8 else "·"
             print(f"  {icon} {f.stem}: {rate:.1%} ({data.get('passed',0)}/{data.get('total',0)})")
 
 
@@ -333,7 +333,7 @@ async def _cmd_meta_harness(args) -> None:
         print()
         d.section("Experiment Results")
         for exp in experiments:
-            icon = "✓" if exp.status == ExperimentStatus.ACCEPTED else "✗"
+            icon = "OK" if exp.status == ExperimentStatus.ACCEPTED else "XX"
             print(f"  {icon} [{exp.experiment_id}] {exp.name}: "
                   f"{exp.baseline_score:.3f} → {exp.candidate_score:.3f} "
                   f"({exp.improvement:+.3f}) — {exp.notes[:60]}")
@@ -345,7 +345,7 @@ async def _cmd_meta_harness(args) -> None:
             d.info("No experiments run yet. Use 'silvia meta-harness run' to start.")
             return
         for h in history[-10:]:
-            icon = "✓" if h["status"] == "accepted" else ("✗" if h["status"] == "rejected" else "·")
+            icon = "OK" if h["status"] == "accepted" else ("XX" if h["status"] == "rejected" else "·")
             print(f"  {icon} [{h['experiment_id']}] {h['name']}: "
                   f"score {h['baseline_score']:.3f}→{h['candidate_score']:.3f} "
                   f"({h['improvement']:+.3f})")
