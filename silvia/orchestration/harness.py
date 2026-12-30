@@ -72,10 +72,20 @@ class Harness:
                     max_tokens=4096,
                 )
             except Exception as e:
-                log.error("Model call failed: %s", e)
-                # Try fallback if worker fails
-                if model_role == ModelRole.WORKER and self._mm.is_available(ModelRole.ORCHESTRATOR):
-                    log.info("Falling back to orchestrator")
+                err_str = str(e)
+                # If the model returned 400 with tools, retry without tools.
+                # Some llama.cpp models don't have a tool-calling chat template.
+                if tools and ("400" in err_str or "Bad Request" in err_str):
+                    log.warning("Tool calling rejected (400) — retrying without tools")
+                    try:
+                        result = await client.chat(conversation, tools=None, max_tokens=4096)
+                        tools = []  # don't pass tools for the rest of this task
+                    except Exception as e2:
+                        task.fail(f"Model error: {e2}")
+                        return f"Error: {e2}"
+                # Try orchestrator fallback on worker failure
+                elif model_role == ModelRole.WORKER and self._mm.is_available(ModelRole.ORCHESTRATOR):
+                    log.info("Worker failed, falling back to orchestrator")
                     client = self._mm.client(ModelRole.ORCHESTRATOR)
                     try:
                         result = await client.chat(conversation, tools=tools if tools else None)
@@ -136,41 +146,26 @@ class Harness:
         tool_names: list[str] | None = None,
         max_iterations: int | None = None,
     ) -> AsyncIterator[str]:
-        """Stream the agent loop, yielding text chunks as they arrive."""
-        from silvia import config as cfg
-        max_iters = max_iterations or cfg.MAX_ITERATIONS
+        """Stream the agent response. No inline tool calls in streaming mode."""
         client = self._mm.client(model_role)
-        tools = (
-            self._tools.schemas_for(tool_names) if tool_names is not None
-            else self._tools.all_schemas()
-        )
-
         task.start()
         conversation = list(messages)
-        iterations = 0
+        full_response = ""
 
-        while iterations < max_iters:
-            iterations += 1
-            task.model_calls += 1
-            full_response = ""
-
-            try:
-                async for chunk in client.stream_chat(
-                    conversation,
-                    tools=tools if tools else None,
-                    max_tokens=4096,
-                ):
-                    full_response += chunk
-                    yield chunk
-            except Exception as e:
-                log.error("Streaming model call failed: %s", e)
-                yield f"\n[Error: {e}]"
-                task.fail(str(e))
-                return
-
-            conversation.append(ChatMessage.assistant(content=full_response))
-            # For streaming we don't do tool calls inline (simple streaming mode)
-            break
+        # Streaming doesn't do inline tool calls — never pass tools here.
+        # Tool-calling happens in run() (non-streaming agentic loop).
+        try:
+            async for chunk in client.stream_chat(
+                conversation,
+                tools=None,
+                max_tokens=4096,
+            ):
+                full_response += chunk
+                yield chunk
+        except Exception as e:
+            log.error("Streaming model call failed: %s", e)
+            task.fail(str(e))
+            raise  # propagate so callers can fall back to run()
 
         task.complete(full_response)
 

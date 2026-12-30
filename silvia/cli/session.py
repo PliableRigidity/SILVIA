@@ -127,27 +127,27 @@ class ChatSession:
 
         d.response_start()
 
-        async def on_tool_call(name: str, args: str):
-            d.tool_call(name, args[:60])
-
-        async def on_tool_result(name: str, result: str, ok: bool):
-            d.tool_result(name, result[:60], ok)
-
+        stream_ok = False
         try:
-            # Use streaming for the final response
             async for chunk in self._harness.stream_run(
                 task, messages, model_role=model_role
             ):
                 d.response_chunk(chunk)
                 response_parts.append(chunk)
+            stream_ok = True
         except Exception as e:
             d.response_end()
-            # Try non-streaming fallback
+            log.warning("Streaming failed (%s), falling back to non-streaming", e)
+            # Non-streaming fallback — fresh task so the harness doesn't see a
+            # double-start, but reuse the same message history.
+            from silvia.orchestration.task import Task as _Task
+            fallback_task = _Task(objective=text)
             try:
-                result = await self._harness.run(task, messages, model_role=model_role)
+                result = await self._harness.run(fallback_task, messages, model_role=model_role)
                 d.response_start()
                 d.response_chunk(result)
                 response_parts = [result]
+                stream_ok = True
             except Exception as e2:
                 d.error(f"Model error: {e2}")
                 return
@@ -194,7 +194,7 @@ class ChatSession:
         availability = await self._mm.check_all()
         d.section("Status")
         for role, ok in availability.items():
-            icon = "✓" if ok else "✗"
+            icon = "OK" if ok else "--"
             spec = self._mm.registry().get(role)
-            print(f"  {icon} {role.value}: {spec.display_name}")
+            print(f"  [{icon}] {role.value}: {spec.display_name}")
         print()
