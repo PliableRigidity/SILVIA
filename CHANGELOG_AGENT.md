@@ -1,5 +1,67 @@
 # Agent Changelog
 
+## 2026-12-30 — SILVIA Agent Architecture v4 — local-first agent system (branch: next/agent-architecture)
+
+**Scope:** New `silvia/` package — independent of `backend/`. No existing backend files modified.
+
+### What was built
+
+New package implementing a full local-first agent execution system:
+
+**Inference layer** (`silvia/inference/`) — abstract `InferenceClient` base with `LlamaCppClient`
+and `PolyStrataClient` (both OpenAI-compatible). `ModelRegistry` maps three roles (ORCHESTRATOR →
+Ornith 1.5 35B via PolyStrata port 8080, WORKER → LFM2.5-8B-A1B via llama.cpp port 8081, ROUTER →
+LFM2.5-350M on CPU via llama.cpp port 8082). `ModelManager` singleton with lazy client creation
+and `check_all()` availability probe.
+
+**Permission engine** (`silvia/permissions/engine.py`) — `PermissionEngine` with configurable
+read/write roots, credential file blocklist (`.env`, `id_rsa`, `credentials.json`), dangerous
+command regex (`rm -rf`, `del /s`, `format C:`, fork bomb, etc.), path traversal guard, full
+audit log.
+
+**Tool registry** (`silvia/tools/`) — `ToolRegistry` with 15 built-in tools: filesystem (read,
+list, glob, grep, write, edit, apply_patch), process (execute_command, process_status,
+stop_process), research (web_fetch with SSRF protection, web_search via SearXNG), coordination
+(ask_user, tool_search, find_skill, load_skill). JSON Schema parameter contracts. Per-tool
+permission checks and async timeouts.
+
+**Router** (`silvia/routing/router.py`) — deterministic regex rules (DIRECT/WORKER/ORCHESTRATOR/
+UNCERTAIN) with optional LFM2.5-350M LLM routing fallback. Profile override via `EXECUTION_PROFILE`
+config (`worker_only`, `orchestrator_only`, `full_routing`, etc.).
+
+**Harness** (`silvia/orchestration/harness.py`) — multi-turn tool-calling agent loop. Models
+propose tool calls; harness validates permissions and executes them. Escalation detection,
+context compaction at 40 messages, orchestrator fallback on worker failure.
+
+**Agent manager** (`silvia/orchestration/agent_manager.py`) — 8 built-in profiles (general,
+coder, explorer, researcher, file_manager, debugger, planner, verifier). `spawn_agent()`,
+`delegate_task()`, `cancel_agent()`, `cleanup_completed()`. Depth limit (`MAX_DELEGATION_DEPTH`)
+prevents recursive spawning.
+
+**Skills** (`silvia/skills/`) — `SkillLoader` parses SKILL.md YAML frontmatter + markdown body.
+`SkillRegistry` with search, `import_from_path`, `import_from_git`. Built-in `git-helper` skill.
+
+**Benchmark** (`silvia/benchmark/`) — 25 deterministic tasks (BM-001..BM-091) across 10
+categories. `BenchmarkRunner` saves JSON results to `benchmark_results/`.
+
+**Meta-harness** (`silvia/meta_harness/experiment.py`) — iterative optimization loop:
+baseline → propose candidate (model or heuristic) → isolated test → accept if >2% improvement.
+Never modifies production harness directly. Experiment history in `meta_harness_runs/*.json`.
+
+**CLI** (`silvia/cli/`) — `python -m silvia` with subcommands: `chat`, `doctor`, `models`,
+`tools`, `skills`, `benchmark`, `meta-harness`. ANSI display layer. ChatSession REPL.
+
+**Model startup scripts** (`scripts/`) — `start_polystrata.bat` (Ornith via PolyStrata),
+`start_worker.bat` (LFM2.5-8B, downloads from HF on first run), `start_router.bat` (LFM2.5-350M,
+CPU-only).
+
+### Test results
+- `silvia/tests/`: 73 passed, 0 failed
+- `backend/tests/`: 371 passed, 6 failed (pre-existing; no regressions introduced)
+
+### Files added (all new, no existing files modified)
+47 new files under `silvia/`, 3 under `scripts/`, `PROGRESS_AGENT_ARCH.md` checkpoint doc.
+
 ## 2026-07-07 — QA repair iteration 2 (hallucination grounding, hardware routing, project evidence)
 
 **Failing tests targeted:** hal-005, og-001, og-005, tu-003, tu-004
