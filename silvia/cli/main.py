@@ -44,10 +44,14 @@ def build_parser() -> argparse.ArgumentParser:
     chat_p.add_argument("--no-stream", action="store_true", help="Disable streaming output")
 
     # serve
-    serve_p = subs.add_parser("serve", help="Start all 3 model servers in separate windows")
+    serve_p = subs.add_parser(
+        "serve",
+        help="Start model servers (Ornith + worker). Router skipped by default — "
+             "llama.exe only supports one active service at a time.",
+    )
     serve_p.add_argument(
         "--wait", action="store_true",
-        help="After launching, poll until all servers are online (or timeout)",
+        help="After launching, poll until servers are online (or timeout)",
     )
     serve_p.add_argument(
         "--timeout", type=int, default=120,
@@ -60,7 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-worker", action="store_true", help="Skip LFM2.5-8B worker (port 8081)",
     )
     serve_p.add_argument(
-        "--skip-router", action="store_true", help="Skip LFM2.5-350M router (port 8082)",
+        "--with-router", action="store_true",
+        help="Also start LFM2.5-350M router (port 8082). WARNING: stops the worker first "
+             "— llama.exe can only run one llama service at a time.",
     )
 
     # doctor
@@ -158,12 +164,19 @@ async def _cmd_serve(args) -> None:
 
     scripts_dir = Path(__file__).parent.parent.parent / "scripts"
 
+    with_router = getattr(args, "with_router", False)
+
+    # llama.exe (Windows App) supports only ONE active service at a time.
+    # Worker and router share that slot — router is opt-in only.
+    if with_router and not getattr(args, "skip_worker", False):
+        d.warn("--with-router will stop the worker service. Only the router will be active.")
+
     servers = []
     if not getattr(args, "skip_ornith", False):
         servers.append(("Ornith 1.5 35B  (PolyStrata)", "start_polystrata.bat", 8080))
     if not getattr(args, "skip_worker", False):
         servers.append(("LFM2.5-8B       (worker)    ", "start_worker.bat",     8081))
-    if not getattr(args, "skip_router", False):
+    if with_router:
         servers.append(("LFM2.5-350M     (router CPU)", "start_router.bat",     8082))
 
     if not servers:
@@ -171,6 +184,8 @@ async def _cmd_serve(args) -> None:
         return
 
     d.section("Starting SILVIA Model Servers")
+    if not with_router:
+        d.info("Router skipped (rule-based routing active). Pass --with-router to enable it.")
 
     procs = []
     for label, bat, port in servers:
@@ -212,7 +227,7 @@ async def _cmd_serve(args) -> None:
         target_roles.add(ModelRole.ORCHESTRATOR)
     if not getattr(args, "skip_worker", False):
         target_roles.add(ModelRole.WORKER)
-    if not getattr(args, "skip_router", False):
+    if with_router:
         target_roles.add(ModelRole.ROUTER)
 
     print()

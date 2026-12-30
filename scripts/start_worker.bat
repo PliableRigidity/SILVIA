@@ -11,12 +11,30 @@ echo Starting LFM2.5-8B-A1B worker on port %PORT%...
 echo Model will be downloaded from HuggingFace on first run if not cached.
 echo.
 
-"%LLAMA_EXE%" serve ^
+:: Stop any existing llama service so we can start on a different port.
+:: Errors here are normal (service may not be running).
+echo Stopping any existing llama service (if running)...
+"%LLAMA_EXE%" service stop >nul 2>&1
+timeout /t 2 /nobreak >nul
+
+echo Launching service on port %PORT%...
+"%LLAMA_EXE%" service restart ^
   -hf %HF_REPO% ^
   --port %PORT% ^
   -ngl %GPU_LAYERS% ^
   -c %CTX% ^
   --host 127.0.0.1
+
+if errorlevel 1 (
+  echo.
+  echo 'service restart' failed. Trying direct serve...
+  "%LLAMA_EXE%" serve ^
+    -hf %HF_REPO% ^
+    --port %PORT% ^
+    -ngl %GPU_LAYERS% ^
+    -c %CTX% ^
+    --host 127.0.0.1
+)
 
 if errorlevel 1 (
   echo.
