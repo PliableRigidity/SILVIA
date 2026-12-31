@@ -13,6 +13,7 @@ from silvia.inference.model_manager import ModelManager, get_model_manager
 from silvia.inference.model_registry import ModelRole
 from silvia.tools.registry import ToolRegistry, get_tool_registry
 from silvia.permissions.engine import get_permission_engine
+from silvia.events import emit
 from .task import Task, TaskStatus, ToolCallRecord
 
 log = logging.getLogger(__name__)
@@ -37,12 +38,57 @@ class Harness:
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
-    async def run(
+    async def run(self, task: Task, messages: list[ChatMessage], *,
+                  model_role: ModelRole = ModelRole.WORKER, stream: bool = False, **kw) -> str:
+        """Execute the agent loop for a task; see ``_run`` for the arguments.
+
+        Publishes ``turn_start``/``turn_end`` (and, inside, model, token, tool,
+        escalation and fallback events) on the event bus. ``stream=True``
+        streams each model reply, publishing ``token`` events as text arrives;
+        the result is identical to a non-streamed run.
+        """
+        emit("turn_start", objective=task.objective[:300], role=model_role.value)
+        status = "failed"
+        try:
+            out = await self._run(task, messages, model_role=model_role, stream=stream, **kw)
+            status = "failed" if out.startswith("Error:") else "completed"
+            return out
+        except asyncio.CancelledError:
+            status = "cancelled"
+            task.status = TaskStatus.CANCELLED
+            raise
+        finally:
+            emit("turn_end", status=status, model_calls=task.model_calls,
+                 tool_calls=len(task.tool_calls))
+
+    def _model_name(self, role: ModelRole) -> str:
+        try:
+            spec = self._mm.registry().get(role)
+            return spec.display_name or spec.id
+        except Exception:
+            return role.value
+
+    async def _chat(self, client, role: ModelRole, conversation, *, stream: bool,
+                    iteration: int, ctx: int, **kw) -> CompletionResult:
+        """One model call, with its events. Streaming only when asked."""
+        emit("model_call", role=role.value, model=self._model_name(role),
+             iteration=iteration, context_limit=ctx, streaming=stream)
+        if stream:
+            kw["on_token"] = lambda text, reasoning=False: emit(
+                "token", text=text, reasoning=reasoning)
+        result = await client.chat(conversation, **kw)
+        emit("model_result", role=role.value, prompt_tokens=result.prompt_tokens,
+             completion_tokens=result.completion_tokens, finish_reason=result.finish_reason,
+             latency_ms=round(result.latency_ms), tool_calls=len(result.tool_calls))
+        return result
+
+    async def _run(
         self,
         task: Task,
         messages: list[ChatMessage],
         *,
         model_role: ModelRole = ModelRole.WORKER,
+        stream: bool = False,
         tool_names: list[str] | None = None,
         stream_callback=None,
         max_iterations: int | None = None,
@@ -107,8 +153,9 @@ class Harness:
             max_tokens = self._max_tokens(conversation, ctx)
 
             try:
-                result = await client.chat(
-                    conversation,
+                result = await self._chat(
+                    client, model_role, conversation, stream=stream,
+                    iteration=iterations, ctx=ctx,
                     tools=tools if tools else None,
                     max_tokens=max_tokens,
                     temperature=max(cfg.TEMPERATURE, UNSTICK_TEMPERATURE) if unstick else cfg.TEMPERATURE,
@@ -125,6 +172,8 @@ class Harness:
                 if kind == "overflow" and not compacted_for_overflow:
                     # Another model won't fix an over-full context: shrink it.
                     log.warning("Context overflow — pruning old tool output and retrying")
+                    emit("notice", level="warning",
+                         text="Context window full: clipped old tool output and retrying")
                     compacted_for_overflow = True
                     _prune_tool_outputs(conversation, keep_last=0, clip=1500)
                     iterations -= 1
@@ -135,6 +184,8 @@ class Harness:
                     delay = 2 * transient_retries
                     log.info("Model call failed transiently (%s); retry %d in %ds",
                              err_str[:100], transient_retries, delay)
+                    emit("notice", level="warning",
+                         text=f"Model call failed ({err_str[:80]}); retry {transient_retries} in {delay}s")
                     await asyncio.sleep(delay)
                     iterations -= 1
                     task.model_calls -= 1
@@ -143,8 +194,11 @@ class Harness:
                     # Retry without tools only when the 400 is *about* tools (e.g. a
                     # chat template without function calling), not e.g. out of VRAM.
                     log.warning("Tool calling rejected (400) — retrying without tools")
+                    emit("notice", level="warning", text="Server rejected tool calling; retrying without tools")
                     try:
-                        result = await client.chat(conversation, tools=None, max_tokens=max_tokens)
+                        result = await self._chat(client, model_role, conversation, stream=stream,
+                                                  iteration=iterations, ctx=ctx,
+                                                  tools=None, max_tokens=max_tokens)
                         tools = []  # don't pass tools for the rest of this task
                     except Exception as e2:
                         task.fail(f"Model error: {e2}")
@@ -154,14 +208,17 @@ class Harness:
                 elif (other := (ModelRole.ORCHESTRATOR if model_role == ModelRole.WORKER
                                 else ModelRole.WORKER)) and self._mm.is_available(other):
                     log.info("%s failed (%s), falling back to %s", model_role.value, err_str[:120], other.value)
+                    emit("fallback", from_role=model_role.value, to_role=other.value, error=err_str[:200])
                     model_role = other
                     client = self._mm.client(other)
                     ctx = self._context_length(model_role)
                     self._fit_context(conversation, ctx, last_prompt_tokens=0)
                     try:
-                        result = await client.chat(conversation, tools=tools if tools else None,
-                                                   max_tokens=self._max_tokens(conversation, ctx),
-                                                   temperature=cfg.TEMPERATURE)
+                        result = await self._chat(client, model_role, conversation, stream=stream,
+                                                  iteration=iterations, ctx=ctx,
+                                                  tools=tools if tools else None,
+                                                  max_tokens=self._max_tokens(conversation, ctx),
+                                                  temperature=cfg.TEMPERATURE)
                     except Exception as e2:
                         task.fail(f"Model error: {e2}")
                         return f"Error: {e2}"
@@ -246,6 +303,8 @@ class Harness:
                 if (model_role == ModelRole.WORKER
                         and self._mm.is_available(ModelRole.ORCHESTRATOR)):
                     log.info("Task %s escalated to orchestrator", task.task_id)
+                    emit("escalation", from_role=model_role.value, to_role="orchestrator",
+                         reason="repeated tool failures or the model asked to escalate")
                     model_role = ModelRole.ORCHESTRATOR
                     client = self._mm.client(model_role)
 
@@ -342,6 +401,7 @@ class Harness:
         results = []
         for tc in tool_calls:
             log.info("Executing tool: %s(%s)", tc.name, str(tc.arguments)[:100])
+            emit("tool_call", id=tc.id, name=tc.name, arguments=tc.arguments)
             if on_tool_call:
                 await on_tool_call(tc.name, tc.arguments)
             if allowed is not None and tc.name not in allowed:
@@ -353,6 +413,8 @@ class Harness:
                 )
             else:
                 tr = await self._tools.execute(tc.name, tc.arguments)
+            emit("tool_result", id=tc.id, name=tc.name, ok=tr.success, text=tr.as_text(),
+                 error=tr.error or "", duration_ms=round(tr.duration_ms or 0), invalid=tr.invalid)
             if on_tool_result:
                 await on_tool_result(tc.name, tr.as_text(), tr.success)
 

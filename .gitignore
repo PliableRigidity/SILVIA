@@ -14,6 +14,7 @@ dist/
 build/
 .venv/
 venv/
+.venv-linux/
 env/
 
 # Node / frontend
@@ -49,3 +50,32 @@ Thumbs.db
 benchmark_results/
 .meta_harness/
 silvia/benchmark/fixtures/
+
+# Model weights (served from LLAMA_CACHE / POLYSTRATA_DATA, never the repo).
+# *.onnx is deliberately not listed: backend/voice ships two small ONNX models.
+*.gguf
+*.ggml
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+
+# Credentials and keys
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa*
+id_ed25519*
+credentials.json
+
+# Caches and runtime traces
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.traces/
+
+# Separate repositories / build output kept next to the code, not part of it
+capri-silvia/
+silvia_v2_ui/
+opencode-reference/

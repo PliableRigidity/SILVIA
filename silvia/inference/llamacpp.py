@@ -86,8 +86,13 @@ class LlamaCppClient(InferenceClient):
         temperature: float = 0.6,
         max_tokens: int = 4096,
         stream: bool = False,
+        on_token=None,
     ) -> CompletionResult:
         payload = self._payload(messages, temperature, max_tokens, False, tools)
+        if on_token is not None:
+            from .base import stream_completion
+            return await stream_completion(self._get_client(), payload, on_token,
+                                           engine="llama.cpp", base=self._base)
 
         t0 = time.monotonic()
         client = self._get_client()

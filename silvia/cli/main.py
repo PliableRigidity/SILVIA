@@ -3,7 +3,7 @@ SILVIA CLI - main entry point (`silvia`, or `python -m silvia`).
 
 Usage:
   silvia                               Interactive chat (same as `silvia chat`)
-  silvia chat [--stream]               Interactive chat
+  silvia chat [--plain] [--stream]     Interactive chat (--plain: line-based)
   silvia run "task" [--yes] [--json]   Run one task non-interactively, print the answer
   silvia status                        Models online, workspace and paths at a glance
   silvia doctor                        Full health check
@@ -25,6 +25,7 @@ Global options (--model, --profile) go before the command:
 from __future__ import annotations
 
 import argparse
+import os
 import asyncio
 import sys
 
@@ -72,6 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
     chat_p.add_argument(
         "--stream", action="store_true",
         help="Stream plain-text replies without tools (default: agentic mode with tools)",
+    )
+    chat_p.add_argument(
+        "--plain", action="store_true",
+        help="Line-based chat without the interactive interface (also used automatically "
+             "when input or output is redirected, TERM=dumb or SILVIA_PLAIN=1)",
     )
 
     run_p = subs.add_parser("run", help="Run one task non-interactively and print the answer")
@@ -457,6 +463,18 @@ def _cmd_config(args) -> None:
 
 
 async def _cmd_chat(args) -> None:
+    if not getattr(args, "plain", False) and not getattr(args, "stream", False):
+        reason = None
+        try:
+            from silvia.tui.app import SilviaTUI, interface_unavailable_reason
+            reason = interface_unavailable_reason()
+        except ImportError as e:  # prompt_toolkit / rich missing
+            reason = f"interface libraries missing ({e.name}); pip install -e ."
+        if reason is None:
+            await SilviaTUI(model_override=getattr(args, "model", None)).run()
+            return
+        if not os.environ.get("SILVIA_PLAIN") and "not a terminal" not in reason:
+            print(f"(plain chat: {reason})", file=sys.stderr)
     from silvia.cli.session import ChatSession
     session = ChatSession(
         stream=getattr(args, "stream", False),

@@ -25,6 +25,10 @@ dependencies = [
     "jsonschema>=4.20",
     "PyYAML>=6.0",
     "beautifulsoup4>=4.12",
+    # Interactive terminal UI (silvia/tui). `silvia chat --plain` and every
+    # non-interactive command work without touching them.
+    "prompt_toolkit>=3.0.43",
+    "rich>=13.7",
 ]
 
 [project.optional-dependencies]

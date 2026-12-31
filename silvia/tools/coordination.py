@@ -8,8 +8,21 @@ from typing import Any, Optional
 
 # ── ask_user ──────────────────────────────────────────────────────────────────
 
+# An interface (the TUI) can answer ask_user itself: reading stdin with input()
+# would fight it for the terminal. None means the plain terminal prompt below.
+_asker = None
+
+
+def set_user_asker(fn) -> None:
+    """Install (or with None remove) an async ``(question, choices) -> str``."""
+    global _asker
+    _asker = fn
+
+
 async def ask_user(question: str, choices: Optional[list[str]] = None) -> str:
     """Request clarification or approval from the user via the terminal."""
+    if _asker is not None:
+        return await _asker(question, choices)
     prompt = f"\n[SILVIA needs input]\n{question}"
     if choices:
         for i, c in enumerate(choices, 1):

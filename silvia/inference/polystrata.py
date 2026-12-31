@@ -37,6 +37,7 @@ class PolyStrataClient(InferenceClient):
         temperature: float = 0.6,
         max_tokens: int = 8192,
         stream: bool = False,
+        on_token=None,
     ) -> CompletionResult:
         payload: dict[str, Any] = {
             "messages": [m.to_openai() for m in messages],
@@ -47,6 +48,10 @@ class PolyStrataClient(InferenceClient):
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if on_token is not None:
+            from .base import stream_completion
+            return await stream_completion(self._get_client(), payload, on_token,
+                                           engine="PolyStrata", base=self._base)
 
         t0 = time.monotonic()
         client = self._get_client()

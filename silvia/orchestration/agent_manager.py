@@ -209,6 +209,9 @@ class AgentManager:
         task = Task(task_id=agent_id, objective=objective, context=context, agent_role=config.role)
         session = AgentSession(agent_id=agent_id, config=config, task=task)
         self._sessions[agent_id] = session
+        from silvia.events import emit
+        emit("subagent_spawn", agent_id=agent_id, profile=profile if isinstance(profile, str) else config.role.value,
+             objective=objective[:300], parent=parent_id or "main")
         log.info("Spawned agent %s (profile=%s, parent=%s)", agent_id, getattr(profile, '__class__.__name__', profile), parent_id)
         return agent_id
 
@@ -248,7 +251,46 @@ class AgentManager:
 
         tool_names = subagent_tool_names(config)
 
-        session._future = asyncio.ensure_future(asyncio.wait_for(
+        # Events from the subagent's own harness are tagged with its id: the
+        # task copies the context at creation, so set the source just for it.
+        from silvia.events import current_source, emit
+        emit("subagent_status", agent_id=agent_id, status="running")
+        token = current_source.set(agent_id)
+        try:
+            session._future = self._start(harness, session, messages, model_role, tool_names, config)
+        finally:
+            current_source.reset(token)
+        try:
+            result = await session._future
+            session.result = result
+            session.status = TaskStatus.COMPLETED
+            emit("subagent_status", agent_id=agent_id, status="completed")
+            emit("subagent_result", agent_id=agent_id, state="completed",
+                 tool_calls=len(session.task.tool_calls), preview=(result or "")[:300])
+            return result
+        except asyncio.CancelledError:
+            session.status = TaskStatus.CANCELLED
+            session.error = "cancelled"
+            emit("subagent_status", agent_id=agent_id, status="cancelled")
+            raise RuntimeError(f"Agent {agent_id} was cancelled")
+        except asyncio.TimeoutError:
+            session.error = f"Agent timed out after {config.timeout_seconds}s"
+            session.status = TaskStatus.FAILED
+            emit("subagent_status", agent_id=agent_id, status="failed")
+            emit("subagent_result", agent_id=agent_id, state="failed",
+                 tool_calls=len(session.task.tool_calls), preview=session.error)
+            raise RuntimeError(session.error)
+        except Exception as e:
+            session.error = str(e)
+            session.status = TaskStatus.FAILED
+            emit("subagent_status", agent_id=agent_id, status="failed")
+            emit("subagent_result", agent_id=agent_id, state="failed",
+                 tool_calls=len(session.task.tool_calls), preview=str(e)[:300])
+            raise
+
+    @staticmethod
+    def _start(harness, session, messages, model_role, tool_names, config):
+        return asyncio.ensure_future(asyncio.wait_for(
             harness.run(
                 session.task,
                 messages,
@@ -259,23 +301,6 @@ class AgentManager:
             ),
             timeout=config.timeout_seconds,
         ))
-        try:
-            result = await session._future
-            session.result = result
-            session.status = TaskStatus.COMPLETED
-            return result
-        except asyncio.CancelledError:
-            session.status = TaskStatus.CANCELLED
-            session.error = "cancelled"
-            raise RuntimeError(f"Agent {agent_id} was cancelled")
-        except asyncio.TimeoutError:
-            session.error = f"Agent timed out after {config.timeout_seconds}s"
-            session.status = TaskStatus.FAILED
-            raise RuntimeError(session.error)
-        except Exception as e:
-            session.error = str(e)
-            session.status = TaskStatus.FAILED
-            raise
 
     async def delegate_task(
         self,

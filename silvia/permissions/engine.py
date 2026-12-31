@@ -124,6 +124,8 @@ class PermissionEngine:
             ok = False
         summary = str(arguments.get("command", arguments))[:80]
         self.record(tool_name, summary, "approved" if ok else "declined", ok)
+        from silvia.events import emit
+        emit("permission", tool=tool_name, summary=summary, decision="approved" if ok else "declined")
         if not ok:
             raise PermissionError(
                 f"The user declined to run {tool_name}: {summary}. "

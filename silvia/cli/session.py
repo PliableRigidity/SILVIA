@@ -97,12 +97,27 @@ def build_system_prompt(role: str | None = None) -> str:
     )
 
 
-class ChatSession:
-    def __init__(self, *, stream: bool = False, model_override: str | None = None):
-        # stream=True: stream plain text without tools (faster first token).
-        # Default: the agentic loop, so the model can actually call its tools.
-        self._stream = stream
+class NoModelAvailable(RuntimeError):
+    pass
+
+
+class Conversation:
+    """One chat conversation, independent of how it is displayed.
+
+    Routing, local (DIRECT) replies, the agent turn and the history live here;
+    the plain REPL (ChatSession) and the TUI (silvia/tui) only present it.
+    Everything the TUI shows live comes from the event bus (silvia/events.py).
+    """
+
+    # Routing strategies the router really has.
+    ROUTE_MODES = {
+        "auto": "LFM2.5-350M router when it is online, otherwise the rules",
+        "rules": "deterministic rules only (no router model call)",
+    }
+
+    def __init__(self, *, model_override: str | None = None, route_mode: str = "auto"):
         self._model_override = (model_override or "").strip().lower() or None
+        self.route_mode = route_mode if route_mode in self.ROUTE_MODES else "auto"
         self._mm = get_model_manager()
         self._harness = Harness(model_manager=self._mm)
         self._router = get_router()
@@ -113,6 +128,170 @@ class ChatSession:
 
     def _build_system_prompt(self) -> str:
         return build_system_prompt()
+
+    # ── Settings the interface can change ────────────────────────────────────
+
+    @property
+    def model_override(self) -> str | None:
+        return self._model_override
+
+    def set_model_override(self, value: str | None) -> None:
+        v = (value or "").strip().lower() or None
+        if v not in (None, "worker", "orchestrator"):
+            raise ValueError(f"unknown model tier: {value}")
+        self._model_override = v
+
+    @property
+    def history(self) -> list[ChatMessage]:
+        return self._history
+
+    def clear(self) -> None:
+        self._history.clear()
+
+    # ── One turn ─────────────────────────────────────────────────────────────
+
+    async def route(self, text: str):
+        """Classify a request with the selected strategy; publishes ``route``."""
+        from silvia.events import emit
+        method = "rules"
+        if self.route_mode == "auto" and self._mm.is_available(ModelRole.ROUTER):
+            method = "llm"
+        try:
+            decision = (await self._router.route_with_llm(text) if method == "llm"
+                        else self._router.route(text))
+        except Exception:
+            decision, method = self._router.route(text), "rules"
+        role = None
+        if decision.category != RouteCategory.DIRECT:
+            r = self._pick_role(decision.category)
+            role = r.value if r else None
+        emit("route", category=decision.category.value, role=role,
+             reason=decision.reasoning, method="forced" if self._model_override and role else method)
+        return decision
+
+    async def respond(self, text: str, *, stream: bool = False) -> tuple[str, str]:
+        """Answer one message. Returns (reply, who): who is "local" for a
+        DIRECT reply, else the model role. Raises NoModelAvailable, and
+        re-raises CancelledError after noting the interruption in history."""
+        route = await self.route(text)
+        if route.category == RouteCategory.DIRECT:
+            reply = self._direct_response(text)
+            self._history.append(ChatMessage.user(text))
+            self._history.append(ChatMessage.assistant(reply))
+            return reply, "local"
+        role = self._pick_role(route.category)
+        if role is None:
+            raise NoModelAvailable("No model is online. Start the servers: silvia models serve")
+        messages = [ChatMessage.system(self._system_prompt)] + self._history + [ChatMessage.user(text)]
+        exchange: list[ChatMessage] = []
+        try:
+            reply = await self._harness.run(Task(objective=text), messages, model_role=role,
+                                            stream=stream, exchange=exchange)
+        except asyncio.CancelledError:
+            # Keep the request in history so "try again" still makes sense, but
+            # none of the half-finished tool exchange.
+            self._history.append(ChatMessage.user(text))
+            self._history.append(ChatMessage.assistant("(Interrupted by the user before finishing.)"))
+            raise
+        if reply.startswith("Error:"):
+            raise RuntimeError(reply[len("Error:"):].strip())
+        self._remember(text, exchange, reply)
+        return reply, role.value
+
+    def compact(self, keep_turns: int = 4, clip: int = 200) -> tuple[int, int]:
+        """Shrink the history without a model call: keep the last ``keep_turns``
+        user turns and clip every older tool result to ``clip`` characters.
+        Returns (estimated tokens before, after)."""
+        from silvia.orchestration.harness import estimate_tokens
+        before = estimate_tokens(self._history)
+        users = [i for i, m in enumerate(self._history) if m.role.value == "user"]
+        if len(users) > keep_turns:
+            self._history = self._history[users[-keep_turns]:]
+        out = []
+        for m in self._history:
+            if m.tool_call_id and len(m.content or "") > clip:
+                m = ChatMessage.tool_result(m.tool_call_id, m.content[:clip] + " [... compacted]", m.name or "")
+            out.append(m)
+        self._history = out
+        return before, estimate_tokens(self._history)
+
+    # A turn's tool calls stay in the history so the next turn knows what was
+    # done (which file was written where). Old tool output is shortened: the
+    # facts that matter later (paths, exit codes, numbers) are usually short.
+    HISTORY_TOOL_CHARS = 600
+    HISTORY_MAX_MESSAGES = 60
+
+    def _remember(self, text: str, exchange: list[ChatMessage], reply: str) -> None:
+        self._history.append(ChatMessage.user(text))
+        for m in exchange:
+            if m.tool_call_id and len(m.content or "") > self.HISTORY_TOOL_CHARS:
+                m = ChatMessage.tool_result(
+                    m.tool_call_id,
+                    m.content[: self.HISTORY_TOOL_CHARS] + " [... shortened]",
+                    m.name or "",
+                )
+            self._history.append(m)
+        self._history.append(ChatMessage.assistant(reply))
+        self._trim_history()
+
+    def _trim_history(self) -> None:
+        """Drop the oldest turns, cutting only at a user message so a tool call
+        is never separated from its result (the server rejects that)."""
+        if len(self._history) <= self.HISTORY_MAX_MESSAGES:
+            return
+        start = len(self._history) - self.HISTORY_MAX_MESSAGES // 2
+        for i in range(start, len(self._history)):
+            if self._history[i].role.value == "user":
+                self._history = self._history[i:]
+                return
+        self._history = self._history[-1:]
+
+    def _pick_role(self, category: RouteCategory) -> Optional[ModelRole]:
+        """Choose the model tier, honouring --model and falling back if offline."""
+        want = ModelRole.ORCHESTRATOR if category == RouteCategory.ORCHESTRATOR else ModelRole.WORKER
+        if self._model_override in ("worker", "orchestrator"):
+            want = ModelRole(self._model_override)
+        order = [want] + [r for r in (ModelRole.WORKER, ModelRole.ORCHESTRATOR) if r != want]
+        for role in order:
+            if self._mm.is_available(role):
+                return role
+        return None
+
+    def _direct_response(self, text: str) -> str:
+        import datetime
+        import re
+
+        t = text.lower().strip()
+        now = datetime.datetime.now()
+        if re.match(r"what\s+time\s+is\s+it", t):
+            return f"It's {now.strftime('%H:%M')}."
+        if re.match(r"what\s+date\s+is\s+it", t):
+            return f"Today is {now.strftime('%A, %d %B %Y')}."
+        if "good morning" in t:
+            return "Good morning! Ready to help."
+        if "good afternoon" in t:
+            return "Good afternoon! What can I do for you?"
+        if "good evening" in t:
+            return "Good evening! How can I help?"
+        if re.match(r"thank", t):
+            return "You're welcome!"
+        if re.match(r"bye\b", t):
+            return "Goodbye!"
+        if _SMALL_TALK.match(t):
+            return "Doing well, thanks. What are we working on?"
+        if re.match(r"(hi|hello|hey|howdy|greetings|yo)\b", t):
+            return "Hello! How can I help you today?"
+        return "I'm here - what do you need?"
+
+
+class ChatSession(Conversation):
+    """The plain line-based REPL: `silvia chat --plain`, pipes and dumb terminals."""
+
+    def __init__(self, *, stream: bool = False, model_override: str | None = None):
+        # stream=True: stream plain text without tools (faster first token).
+        # Default: the agentic loop, so the model can actually call its tools.
+        super().__init__(model_override=model_override)
+        self._stream = stream
 
     async def _approve(self, tool_name: str, arguments: dict) -> bool:
         """Interactive y/n/always prompt before a confirmable tool runs."""
@@ -210,11 +389,7 @@ class ChatSession:
     async def _process(self, text: str) -> None:
         from silvia.cli import display as d
 
-        # Route the request
-        try:
-            route = await self._router.route_with_llm(text)
-        except Exception:
-            route = self._router.route(text)
+        route = await self.route(text)
 
         # Handle direct responses without model
         if route.category == RouteCategory.DIRECT:
@@ -246,48 +421,6 @@ class ChatSession:
         if full_response is None:
             return
         self._remember(text, exchange, full_response)
-
-    # A turn's tool calls stay in the history so the next turn knows what was
-    # done (which file was written where). Old tool output is shortened: the
-    # facts that matter later (paths, exit codes, numbers) are usually short.
-    HISTORY_TOOL_CHARS = 600
-    HISTORY_MAX_MESSAGES = 60
-
-    def _remember(self, text: str, exchange: list[ChatMessage], reply: str) -> None:
-        self._history.append(ChatMessage.user(text))
-        for m in exchange:
-            if m.tool_call_id and len(m.content or "") > self.HISTORY_TOOL_CHARS:
-                m = ChatMessage.tool_result(
-                    m.tool_call_id,
-                    m.content[: self.HISTORY_TOOL_CHARS] + " [... shortened]",
-                    m.name or "",
-                )
-            self._history.append(m)
-        self._history.append(ChatMessage.assistant(reply))
-        self._trim_history()
-
-    def _trim_history(self) -> None:
-        """Drop the oldest turns, cutting only at a user message so a tool call
-        is never separated from its result (the server rejects that)."""
-        if len(self._history) <= self.HISTORY_MAX_MESSAGES:
-            return
-        start = len(self._history) - self.HISTORY_MAX_MESSAGES // 2
-        for i in range(start, len(self._history)):
-            if self._history[i].role.value == "user":
-                self._history = self._history[i:]
-                return
-        self._history = self._history[-1:]
-
-    def _pick_role(self, category: RouteCategory) -> Optional[ModelRole]:
-        """Choose the model tier, honouring --model and falling back if offline."""
-        want = ModelRole.ORCHESTRATOR if category == RouteCategory.ORCHESTRATOR else ModelRole.WORKER
-        if self._model_override in ("worker", "orchestrator"):
-            want = ModelRole(self._model_override)
-        order = [want] + [r for r in (ModelRole.WORKER, ModelRole.ORCHESTRATOR) if r != want]
-        for role in order:
-            if self._mm.is_available(role):
-                return role
-        return None
 
     async def _agentic_reply(
         self, text: str, messages: list[ChatMessage], model_role: ModelRole,
@@ -345,32 +478,6 @@ class ChatSession:
             return await self._agentic_reply(text, messages, model_role)
         d.response_end()
         return "".join(parts)
-
-    def _direct_response(self, text: str) -> str:
-        import datetime
-        import re
-
-        t = text.lower().strip()
-        now = datetime.datetime.now()
-        if re.match(r"what\s+time\s+is\s+it", t):
-            return f"It's {now.strftime('%H:%M')}."
-        if re.match(r"what\s+date\s+is\s+it", t):
-            return f"Today is {now.strftime('%A, %d %B %Y')}."
-        if "good morning" in t:
-            return "Good morning! Ready to help."
-        if "good afternoon" in t:
-            return "Good afternoon! What can I do for you?"
-        if "good evening" in t:
-            return "Good evening! How can I help?"
-        if re.match(r"thank", t):
-            return "You're welcome!"
-        if re.match(r"bye\b", t):
-            return "Goodbye!"
-        if _SMALL_TALK.match(t):
-            return "Doing well, thanks. What are we working on?"
-        if re.match(r"(hi|hello|hey|howdy|greetings|yo)\b", t):
-            return "Hello! How can I help you today?"
-        return "I'm here - what do you need?"
 
     def _print_help(self) -> None:
         from silvia.cli import display as d

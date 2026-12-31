@@ -97,6 +97,98 @@ class ModelInfo:
     supports_streaming: bool = True
 
 
+TokenCallback = Any  # (text: str, reasoning: bool) -> None
+
+
+async def stream_completion(client, payload: dict[str, Any], on_token: TokenCallback,
+                            *, engine: str, base: str) -> CompletionResult:
+    """POST an OpenAI-style chat request with ``stream: true`` and assemble the
+    same CompletionResult a non-streaming call returns, calling
+    ``on_token(text, reasoning)`` for each piece of text as it arrives.
+
+    Tool calls arrive as fragments keyed by ``index`` (name first, then the
+    JSON arguments in pieces) and are joined before parsing, so a streamed
+    reply and a non-streamed one give the harness identical results.
+    Errors are raised with the same messages as the non-streaming path, so the
+    harness's retry and fallback logic is unchanged.
+    """
+    import json
+    import uuid
+
+    import httpx
+
+    payload = dict(payload, stream=True, stream_options={"include_usage": True})
+    t0 = time.monotonic()
+    ttft = 0.0
+    content: list[str] = []
+    calls: dict[int, dict[str, Any]] = {}
+    finish = "stop"
+    usage: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
+    model = ""
+    try:
+        async with client.stream("POST", "/chat/completions", json=payload) as resp:
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", "replace")
+                raise RuntimeError(f"{engine} returned {resp.status_code}: {body[:300]}")
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if chunk == "[DONE]":
+                    break
+                try:
+                    d = json.loads(chunk)
+                except json.JSONDecodeError:
+                    continue
+                model = d.get("model") or model
+                usage = d.get("usage") or usage
+                timings = d.get("timings") or timings
+                for choice in d.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    for key, is_reasoning in (("reasoning_content", True), ("content", False)):
+                        text = delta.get(key)
+                        if text:
+                            if not ttft:
+                                ttft = (time.monotonic() - t0) * 1000
+                            if not is_reasoning:
+                                content.append(text)
+                            on_token(text, is_reasoning)
+                    for frag in delta.get("tool_calls") or []:
+                        slot = calls.setdefault(int(frag.get("index", len(calls))),
+                                                {"id": "", "name": "", "args": []})
+                        slot["id"] = frag.get("id") or slot["id"]
+                        fn = frag.get("function") or {}
+                        slot["name"] += fn.get("name") or ""
+                        if fn.get("arguments"):
+                            slot["args"].append(fn["arguments"])
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+    except (httpx.ConnectError, httpx.TimeoutException) as e:
+        raise RuntimeError(f"Cannot reach {engine} at {base}: {e}") from e
+
+    tool_calls: list[ToolCall] = []
+    for _, slot in sorted(calls.items()):
+        raw = "".join(slot["args"]) or "{}"
+        try:
+            args = json.loads(raw)
+        except json.JSONDecodeError:
+            args = {"_raw": raw}
+        tool_calls.append(ToolCall(id=slot["id"] or str(uuid.uuid4()), name=slot["name"], arguments=args))
+    prompt = usage.get("prompt_tokens") or (
+        (timings.get("prompt_n") or 0) + (timings.get("cache_n") or 0))
+    return CompletionResult(
+        content="".join(content),
+        tool_calls=tool_calls,
+        finish_reason=finish,
+        prompt_tokens=int(prompt or 0),
+        completion_tokens=int(usage.get("completion_tokens") or timings.get("predicted_n") or 0),
+        model=model,
+        latency_ms=(time.monotonic() - t0) * 1000,
+        ttft_ms=ttft,
+    )
+
+
 class InferenceClient(abc.ABC):
     """Engine-agnostic inference client interface."""
 
@@ -109,7 +201,10 @@ class InferenceClient(abc.ABC):
         temperature: float = 0.6,
         max_tokens: int = 4096,
         stream: bool = False,
+        on_token: TokenCallback | None = None,
     ) -> CompletionResult:
+        """One model reply. With ``on_token`` the reply is streamed and each
+        piece of text is passed to it as it arrives; the result is the same."""
         ...
 
     @abc.abstractmethod
