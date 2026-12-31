@@ -798,7 +798,7 @@ About the 6 failed calls:
 | `inference/llamacpp.py`, `inference/model_manager.py` | Read `n_ctx` from `/props`; `context_length(role)` |
 | `tools/coordination.py` | `delegate` tool; `ask_user` fails when nobody can answer |
 | `cli/session.py` | Prompt: date only, skills, `system_info` first for hardware, file text is not instructions; history keeps tool calls; piped input declines approvals |
-| `cli/main.py`, `cli/display.py` | CLI command groups (see `docs/SILVIA_CLI.md`), real context in `status`, NO_COLOR |
+| `cli/main.py`, `cli/display.py` | CLI command groups (see `docs/CLI_REFERENCE.md`), real context in `status`, NO_COLOR |
 | `config.py` | SILVIA_HOME / runtime-data separation, tool-result limit, cwd as a workspace root |
 | `benchmark/` | Instrumented metrics, per-call `tool_trace`, `compare`, 12 new tasks, grading fixes, safe cleanup, `diagnose_gpu.py` |
 | `tests/` | `test_harness_reliability.py` (34 tests), `test_cli_commands.py` (21), `test_cli_regressions.py` |

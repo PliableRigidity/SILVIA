@@ -5,7 +5,7 @@ personality. Every LLM-generated reply (free chat, grounded web answers,
 Hermes synthesis) builds its system prompt here so that SILVIA sounds like
 one continuous presence rather than a different bot per code path.
 
-Design rules (see docs/PERSONALITY.md for the full specification):
+Design rules (see docs/backend/PERSONALITY.md for the full specification):
 - Tone is detected deterministically from the query — no LLM call, no
   guessing. Serious topics always win over everything else.
 - The core prompt is kept compact because the conversation model is small

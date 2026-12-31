@@ -1,386 +1,145 @@
-# Development Setup Guide
+# Developing SILVIA
 
-## Prerequisites
+How to work on the `silvia/` package: layout, workflow, tests, benchmarks,
+extension points and debugging. Install it first with
+[GETTING_STARTED.md](GETTING_STARTED.md).
 
-- Python 3.9+
-- pip or conda
-- Git
-- Ollama (for local LLM) - [Download here](https://ollama.ai)
-- Node.js 16+ (for UI development)
+## Repository layout
 
-## Backend Setup
-
-### 1. Create Python Environment
-
-```bash
-cd backend
-
-# Using venv
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-# Or using conda
-conda create -n magi-assistant python=3.11
-conda activate magi-assistant
-```
-
-### 2. Install Dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### 3. Configure Ollama
-
-Start Ollama service:
-
-```bash
-ollama serve
-```
-
-In another terminal, pull required models:
-
-```bash
-# For decision mode (MAGI)
-ollama pull phi4-mini-reasoning:latest
-ollama pull qwen2.5:3b
-ollama pull gemma2:2b
-ollama pull phi3:mini
-
-# For conversation mode (lighter models)
-ollama pull mistral:latest
-ollama pull neural-chat:latest
-```
-
-### 4. Environment Configuration
-
-Create a `.env` file in the root directory:
-
-```bash
-# Ollama
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_CHAT_URL=http://localhost:11434/api/chat
-
-# Models
-WORLD_MODEL_NAME=phi4-mini-reasoning:latest
-ACTION_GENERATOR_MODEL=qwen2.5:3b
-SARASWATI_MODEL=phi4-mini-reasoning:latest
-LAKSHMI_MODEL=gemma2:2b
-DURGA_MODEL=qwen2.5:3b
-VIVEKA_MODEL=phi3:mini
-
-# Conversation
-CONVERSATION_MODEL=mistral:latest
-CONVERSATION_TEMPERATURE=0.7
-
-# Logging
-LOG_LEVEL=INFO
-
-# Features (enable/disable subsystems)
-ENABLE_VOICE=false
-ENABLE_WORLD_EVENTS=false
-ENABLE_ACTIONS=false
-ENABLE_DEVICES=false
-ENABLE_MEMORY_STORE=false
-```
-
-### 5. Run the Backend
-
-```bash
-# Simple mode
-python main.py
-
-# Or with uvicorn (development with auto-reload)
-uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
-```
-
-The API will be available at `http://localhost:8000`
-
-API documentation: `http://localhost:8000/docs` (Swagger UI)
-
-## Frontend Setup
-
-### 1. Install Dependencies
-
-```bash
-cd ui
-npm install
-```
-
-### 2. Environment Configuration
-
-Create `ui/.env`:
+The repository holds several applications. This work concerns `silvia/`.
 
 ```
-VITE_API_URL=http://localhost:8000
-VITE_WS_URL=ws://localhost:8000
+CMD-CTR/
+├── silvia/                     SILVIA agent (this documentation)
+│   ├── __init__.py, __main__.py   version; `python -m silvia`
+│   ├── config.py               every setting (env vars / .env)
+│   ├── events.py               event bus for the UI
+│   ├── cli/                    main.py (argparse commands), session.py (Conversation, plain chat), display.py
+│   ├── tui/                    app.py (prompt_toolkit app), state.py (LiveState), render.py (Rich), commands.py (slash commands)
+│   ├── orchestration/          harness.py (agent loop), agent_manager.py (subagents), task.py
+│   ├── routing/                router.py (rules + optional router model)
+│   ├── inference/              base.py (types, streaming), llamacpp.py, polystrata.py, model_registry.py, model_manager.py
+│   ├── tools/                  registry.py + fs.py, process.py, system.py, research.py, coordination.py
+│   ├── permissions/            engine.py
+│   ├── skills/                 loader.py, registry.py, examples/git-helper/SKILL.md
+│   ├── benchmark/              runner.py, tasks/task_suite.py, fixtures/, diagnose_gpu.py
+│   ├── meta_harness/           experiment.py
+│   └── tests/                  pytest suite (215 tests)
+├── scripts/                    model launchers (.bat), install_silvia_command.ps1/.sh
+├── docs/                       this documentation; docs/backend/ = the older CMD-CTR backend docs
+├── pyproject.toml              packaging for silvia/ only
+├── backend/, frontend/, agent/, magi_ui/, silvia-agent/ …   the separate CMD-CTR application and earlier generations
+└── OPENCODE_HARNESS_COMPARISON.md, PROGRESS_AGENT_ARCH.md, OPEN_SILVIA_*.md   records of past work
 ```
 
-### 3. Run Development Server
+`silvia/` imports nothing from `backend/`, and the backend imports nothing
+from `silvia/`.
 
-```bash
-npm run dev
+## Workflow
+
+1. Work on a branch (this phase: `next/agent-architecture`).
+2. Make the change with a test (`silvia/tests/`).
+3. Run the unit tests (seconds).
+4. If the change touches prompts, tool descriptions, routing or the harness
+   loop, run the worker benchmark and compare it with a baseline from the
+   same tree.
+5. Update the relevant page in `docs/`.
+
+The editable install means edits apply immediately, with no reinstall
+(except after `pyproject.toml` changes).
+
+## Tests
+
+```powershell
+.venv\Scripts\python -m pytest silvia/tests -q          # SILVIA: 215 tests, ~15 s, no models needed
+python -m pytest backend/tests -q                        # CMD-CTR backend: 377 tests (system Python: needs FastAPI, not in .venv)
 ```
 
-The UI will be available at `http://localhost:5173`
+| File | Covers |
+|---|---|
+| `test_harness_reliability.py` | loop endings, budgets, escalation, retries, context trimming, tool scope (scripted fake models) |
+| `test_tui.py` | event bus, streamed-completion assembly, harness events, LiveState, slash commands, approvals, plain fallback, the app driven through a pipe |
+| `test_tools.py`, `test_permissions.py` | tools, argument repair, roots, the dangerous-command block |
+| `test_cli_commands.py`, `test_cli_regressions.py` | CLI commands, approvals in `run` and chat, regressions from manual testing |
+| `test_routing.py`, `test_agent_manager.py`, `test_inference.py`, `test_skills.py` | their modules |
 
-### 4. Build for Production
+Tests use scripted fake models (`Scripted`, `MM` in
+`test_harness_reliability.py`), `httpx.MockTransport` for HTTP, and
+prompt_toolkit's `create_pipe_input` and `DummyOutput` for the TUI. Pitfalls:
+- `silvia.cli.session` binds `get_model_manager` at import. A test that
+  monkeypatches the module function before session is first imported can
+  leak its stub, so give a `Conversation` in a test a fresh `ModelManager()`.
+- Tests that touch files use the `ws` fixture, which points the roots at
+  `tmp_path`.
 
-```bash
-npm run build
+## Static checks
+
+No linter is configured in `pyproject.toml`. The checkpoint uses:
+
+```powershell
+python -m ruff check silvia --select F,E9 --exclude silvia/benchmark/fixtures   # pyflakes errors and syntax
+python -m compileall -q silvia
 ```
 
-## Running Everything
+## Benchmarks
 
-### Option A: Terminal Tabs
+See [BENCHMARKING.md](BENCHMARKING.md). The minimal before/after procedure:
 
-Terminal 1:
-```bash
-ollama serve
+```powershell
+$env:SILVIA_TEMPERATURE = "0"
+silvia --model worker benchmark run --label before --repeat 2
+# ...change...
+silvia --model worker benchmark run --label after --repeat 2
+silvia benchmark compare before after
 ```
 
-Terminal 2:
-```bash
-cd backend
-python main.py
-```
+## Extending SILVIA
 
-Terminal 3:
-```bash
-cd ui
-npm run dev
-```
+| To add | See |
+|---|---|
+| a tool | [TOOLS.md](TOOLS.md#adding-a-tool) |
+| a skill | [SKILLS.md](SKILLS.md#writing-a-skill) |
+| a subagent profile | [SUBAGENTS.md](SUBAGENTS.md#adding-a-profile) |
+| an inference backend | [MODELS_AND_INFERENCE.md](MODELS_AND_INFERENCE.md#adding-an-inference-backend) |
+| harness behaviour | [ORCHESTRATION.md](ORCHESTRATION.md#harness-extension-points) |
+| a benchmark task | [BENCHMARKING.md](BENCHMARKING.md#adding-a-task) |
+| a TUI slash command | `silvia/tui/commands.py`: write `async def cmd_x(app, arg)` and add a `Command` to `COMMANDS`. Only add commands that work |
+| something the TUI should show | emit an event from the core (`silvia.events.emit(kind, **data)`), handle it in `tui/state.py LiveState.handle`, render it in `tui/render.py` |
 
-### Option B: Using a Script
+Rules that kept the harness reliable:
+- Deterministic tools beat prompt hints.
+- Fail loudly with an error, never a guess.
+- Put task hints in tool descriptions, not the system prompt.
+- Keep core modules free of UI code.
+- Rich consoles in the TUI use `markup=False`: shown text is data. Build
+  styled cells with `rich.text.Text`, never `"[dim]...[/dim]"` strings.
 
-Create `start_all.sh`:
+## Logging and debugging
 
-```bash
-#!/bin/bash
-echo "Starting Ollama..."
-ollama serve &
+| Where | What |
+|---|---|
+| `.silvia/tui.log` | the TUI's log, all modules, at `SILVIA_LOG_LEVEL` (default INFO). The TUI logs to a file so output doesn't tear the screen |
+| stderr | the plain CLI: Python's default logging (warnings and errors) |
+| `.silvia/tool-output/` | full text of every tool result that was truncated for the model |
+| `.silvia/background/` | output of background processes |
+| `benchmark_results/*.json` | per-task traces: tool, arguments, ok, result |
+| Ctrl+O in the TUI | full arguments and output of any tool call this session |
+| `silvia status`, `silvia doctor` | model availability, real context size, roots, configuration |
+| `silvia run --json` | machine-readable answer plus tool-call outcomes |
 
-sleep 2
+`config paths` lists `logs/silvia/`, but nothing writes there at this
+checkpoint.
 
-echo "Starting Backend..."
-cd backend
-python main.py &
+The headless TUI driver used during development sends keys through a pipe
+and reads the renderer's screen buffer; see `test_tui.py` for the pattern.
 
-sleep 2
+## Code conventions
 
-echo "Starting Frontend..."
-cd ui
-npm run dev &
-
-wait
-```
-
-Run with:
-```bash
-bash start_all.sh
-```
-
-## Testing the API
-
-### Using curl
-
-```bash
-# Conversation mode
-curl -X POST http://localhost:8000/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "What is the capital of France?",
-    "mode": "conversation"
-  }'
-
-# Decision mode
-curl -X POST http://localhost:8000/api/decide \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "Should I learn Python or JavaScript?",
-    "goal": "Get a job in tech",
-    "constraints": ["Only 3 months to learn"],
-    "mode": "decision"
-  }'
-```
-
-### Using Python
-
-```python
-import requests
-import json
-
-BASE_URL = "http://localhost:8000"
-
-# Conversation request
-response = requests.post(
-    f"{BASE_URL}/api/chat",
-    json={
-        "query": "What is the capital of France?",
-        "mode": "conversation"
-    }
-)
-print(json.dumps(response.json(), indent=2))
-```
-
-### Using Postman or Insomnia
-
-1. Import the API collection
-2. Set base URL to `http://localhost:8000`
-3. Use provided request templates
-
-## Debugging
-
-### Enable Debug Logging
-
-Modify `backend/utils/logger.py`:
-
-```python
-setup_logging(level=logging.DEBUG)
-```
-
-Or set environment variable:
-
-```bash
-LOG_LEVEL=DEBUG python main.py
-```
-
-### Check Logs
-
-```bash
-tail -f logs/app.log       # Follow app logs
-tail -f logs/errors.log    # Follow error logs
-```
-
-### Debug MAGI Pipeline
-
-Add debug prints in decision mode:
-
-```python
-# In backend/modes/decision/orchestrator.py
-logger.debug(f"Situation model: {situation_model}")
-logger.debug(f"Actions: {action_set}")
-```
-
-## Common Issues
-
-### Ollama Connection Refused
-
-```
-Error: Connection to http://localhost:11434 refused
-```
-
-**Solution**: Make sure Ollama is running:
-```bash
-ollama serve
-```
-
-### Model Not Found
-
-```
-Error: Model not found: phi4-mini-reasoning:latest
-```
-
-**Solution**: Pull the model:
-```bash
-ollama pull phi4-mini-reasoning:latest
-```
-
-### Port Already in Use
-
-```
-Error: Address already in use: ('0.0.0.0', 8000)
-```
-
-**Solution**: Use a different port:
-```bash
-python main.py --port 8001
-```
-
-Or kill the process:
-```bash
-lsof -i :8000
-kill -9 <PID>
-```
-
-### CORS Issues
-
-If frontend can't reach backend, check CORS settings in `backend/main.py`:
-
-```python
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-```
-
-## Running Tests
-
-```bash
-# Run all tests
-pytest
-
-# Run specific test file
-pytest tests/test_conversation.py
-
-# Run with coverage
-pytest --cov=backend tests/
-
-# Run async tests
-pytest -v -s tests/test_async.py
-```
-
-## IDE Setup
-
-### VS Code
-
-Install extensions:
-- Python
-- Pylance
-- FastAPI
-- REST Client
-
-`.vscode/settings.json`:
-
-```json
-{
-  "python.linting.enabled": true,
-  "python.linting.pylintEnabled": true,
-  "[python]": {
-    "editor.defaultFormatter": "ms-python.python",
-    "editor.formatOnSave": true
-  }
-}
-```
-
-### PyCharm
-
-- Right-click on `venv` → "Configure Python Interpreter"
-- Run configurations:
-  - Script: `backend/main.py`
-  - Working directory: Project root
-
-## Next Steps
-
-1. **Understand the architecture**: Read [ARCHITECTURE.md](ARCHITECTURE.md)
-2. **Learn about modes**: Read [MODES.md](MODES.md)
-3. **Explore existing MAGI system**: Check `backend/modes/decision/`
-4. **Start implementing Phase 2**: Voice Pipeline ([VOICE.md](VOICE.md))
-
-## Useful Resources
-
-- [FastAPI Documentation](https://fastapi.tiangolo.com)
-- [Pydantic Documentation](https://docs.pydantic.dev)
-- [Ollama Documentation](https://ollama.ai/library)
-- [React Documentation](https://react.dev)
-- [Vite Documentation](https://vitejs.dev)
-
-## Getting Help
-
-- Check logs in `logs/` directory
-- Review API documentation at `/docs` endpoint
-- Ask in development channel
-- Open an issue with detailed error messages
+- Python ≥ 3.11, `from __future__ import annotations`, async throughout the
+  core.
+- Ideas adapted from OpenCode (MIT) carry an attribution comment. OpenCode is
+  a read-only reference, and no code was copied. Code from AGPL projects
+  (World Monitor) must never be copied or ported.
+- Configuration lives in `silvia/config.py`. Read settings at call time
+  (`from silvia import config as cfg; cfg.X`), so tests and `--profile` can
+  override them.

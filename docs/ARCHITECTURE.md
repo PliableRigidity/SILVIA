@@ -1,373 +1,279 @@
-# SILVIA Architecture
+# SILVIA agent: architecture
 
-## Table of Contents
+This describes the **SILVIA agent** in `silvia/` (branch `next/agent-architecture`)
+as the code stands at this checkpoint. The older CMD-CTR web/voice system in
+`backend/` and `frontend/` is a separate application. It shares the
+repository but none of this code (see [backend/README.md](backend/README.md)).
 
-1. [System Overview](#system-overview)
-2. [Frontend → Backend Data Flow](#frontend--backend-data-flow)
-3. [LLM Routing](#llm-routing)
-4. [Voice Pipeline](#voice-pipeline)
-5. [Hardware Board Architecture](#hardware-board-architecture)
-6. [Node Registry Architecture](#node-registry-architecture)
-7. [Database Schema](#database-schema)
-8. [Background Loops](#background-loops)
+Status labels used across these docs:
+- **Working:** implemented, covered by tests, and used live.
+- **Partial:** implemented with known gaps.
+- **Unverified:** implemented but not exercised against real models or systems.
+- **Planned:** not implemented.
 
----
+## 1. What SILVIA is
 
-## System Overview
-
-```mermaid
-graph TB
-    subgraph Frontend["Frontend (React + Vite, port 5173/8001)"]
-        CC[CommandCenterPage]
-        HB[HardwareBoardPage]
-        IB[IntelBoardPage]
-        VD[VoiceDiagnosticsPage]
-    end
-
-    subgraph Backend["Backend (FastAPI, port 8000)"]
-        API[API Layer]
-        CS[Conversation Service gemma3:4b]
-        PL[Tool Planner qwen2.5:3b]
-        HE[Hermes Engine phi4-mini-reasoning]
-        HA[Hardware Assistant regex routing]
-        VS[Vision Service]
-        NS[Node Service]
-        WO[Watch Officer]
-        DA[Desktop Awareness]
-        PO[Personal Ops]
-        SM[Semantic Memory]
-    end
-
-    subgraph Storage["Storage"]
-        DB[(data/cmdctr.db SQLite)]
-    end
-
-    subgraph LLMs["Local LLMs via Ollama"]
-        G[gemma3:4b conversation]
-        Q[qwen2.5:3b tool planning]
-        P[phi4-mini-reasoning Hermes + world]
-        G2[gemma2:2b Lakshmi]
-        E[nomic-embed-text embeddings]
-        L[llava vision optional]
-    end
-
-    Frontend -->|HTTP REST + WebSocket| API
-    API --> CS
-    API --> HA
-    API --> VS
-    API --> NS
-    CS --> PL
-    CS --> HE
-    PL --> Q
-    CS --> G
-    HE --> P
-    VS --> L
-    SM --> E
-    NS --> WO
-    Backend --> DB
-```
-
----
-
-## Frontend → Backend Data Flow
-
-### Chat Request
+SILVIA is a local-first engineering agent: a command-line and terminal-UI
+program that answers questions and carries out tasks on your computer with
+local language models. It works on files, runs commands and delegates to
+subagents. The models run in separate inference servers on the same machine.
+SILVIA talks to them over HTTP and never runs model code itself.
 
 ```mermaid
-sequenceDiagram
-    participant U as User
-    participant FE as Frontend
-    participant API as POST /api/assistant/chat
-    participant PL as Planner qwen2.5:3b
-    participant TL as Tool Executor
-    participant EX as Conversation gemma3:4b
-
-    U->>FE: types message
-    FE->>API: {message, history}
-    API->>PL: classify intent
-    alt tool needed
-        PL-->>API: call_tool JSON
-        API->>TL: execute tool
-        TL-->>API: structured result
-    else no tool
-        PL-->>API: final
-    end
-    API->>EX: synthesize response
-    EX-->>API: response text
-    API-->>FE: {reply, tool_results}
-    FE-->>U: display
+flowchart LR
+    U[You] -->|terminal| FE["Front ends<br/>TUI · plain chat · silvia run"]
+    FE --> CONV[Conversation<br/>routing + history]
+    CONV --> R[Router<br/>rules / LFM2.5-350M]
+    CONV --> H[Harness<br/>agent loop]
+    H --> MM[Model manager]
+    MM -->|HTTP /v1| W["Worker<br/>LFM2.5-8B-A1B<br/>llama.cpp :8081"]
+    MM -->|HTTP /v1| O["Orchestrator<br/>Ornith 1.5 35B-A3B<br/>PolyStrata :8080"]
+    MM -.->|optional| RT["Router model<br/>LFM2.5-350M :8082"]
+    H --> PE[Permission engine]
+    PE --> TR[Tool registry<br/>17 tools]
+    TR --> SK[Skill registry]
+    TR --> AM[Agent manager<br/>8 subagent profiles]
+    AM --> H
+    H -. events .-> BUS[(Event bus)]
+    BUS -.-> FE
 ```
 
-### Hardware Assistant — Preview/Confirm Flow
+## 2. Components
 
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant FE as Hardware Assistant Panel
-    participant API as POST /api/hardware/assistant
-    participant HA as HardwareAssistantService
-    participant DB as SQLite
-
-    U->>FE: "I bought: 5 ESP32-S3"
-    FE->>API: {message, pending_action: null}
-    API->>HA: handle(message)
-    HA->>DB: find_part_smart("ESP32-S3")
-    DB-->>HA: existing part qty=3
-    HA-->>API: {reply: "preview...", pending_action: {...}, committed: false}
-    API-->>FE: preview shown
-
-    U->>FE: "confirm"
-    FE->>API: {message: "confirm", pending_action: {...}}
-    API->>HA: execute(pending_action)
-    HA->>DB: update_part qty=8
-    HA-->>API: {committed: true}
-    API-->>FE: confirmed
-```
-
-### WebSocket Events
-
-The frontend connects to `ws://{host}:8000/api/ws/events` on page load. Events are pushed from background loops:
-
-| Event Type | Payload | Triggered by |
-|---|---|---|
-| `node_telemetry` | `{node_id, cpu, ram, disk, battery, ...}` | Agent poll loop every 30s |
-| `watch_alert` | `{severity, message, category}` | Watch Officer rule match |
-| `reminder_due` | `{message, escalation_level}` | Reminder loop |
-
----
-
-## LLM Routing
-
-| Model | Role | Temperature | Why |
+| Layer | Package | Responsibility | Status |
 |---|---|---|---|
-| `qwen2.5:3b` | Tool planner | 0.7 | Fast structured JSON output |
-| `gemma3:4b` | Conversation | — | Natural language synthesis |
-| `phi4-mini-reasoning` | World model + Hermes | 0.2 | Structured reasoning, multi-step |
-| `gemma2:2b` | Lakshmi debate brain | 0.4 | Balanced second opinion |
-| `qwen2.5:3b` | Durga debate brain | 0.8 | Contrarian high-temperature |
-| `nomic-embed-text` | Embeddings | — | Semantic memory search |
-| `llava` | Vision (optional) | — | Component detection from images |
+| Front ends | `silvia/cli/`, `silvia/tui/` | Argument parsing, the plain REPL, the interactive TUI, one-shot `run` | Working |
+| Conversation | `silvia/cli/session.py` (`Conversation`) | Routing a message, local replies, history, compaction | Working |
+| Routing | `silvia/routing/router.py` | Classify a request: DIRECT, WORKER, ORCHESTRATOR | Working (rules); Unverified (router model) |
+| Harness | `silvia/orchestration/harness.py` | The agent loop: model calls, tool execution, retries, escalation, context budget | Working |
+| Tasks | `silvia/orchestration/task.py` | Task state, tool-call records, subagent configuration | Working |
+| Subagents | `silvia/orchestration/agent_manager.py` | Profiles, spawn, run, limits, results | Working |
+| Inference | `silvia/inference/` | Model registry, clients for llama.cpp and PolyStrata, streaming | Working |
+| Tools | `silvia/tools/` | 17 tools in 7 categories, argument repair, output limits | Working |
+| Permissions | `silvia/permissions/engine.py` | Folder roots, dangerous-command block, approvals, audit list | Working |
+| Skills | `silvia/skills/` | SKILL.md loading, search, import | Partial |
+| Events | `silvia/events.py` | In-process publish/subscribe of runtime events | Working |
+| Benchmark | `silvia/benchmark/` | 36 graded tasks, metrics, result files, comparison | Working |
+| Meta-harness | `silvia/meta_harness/` | Benchmark-driven configuration experiments | Partial (prototype) |
+| Config | `silvia/config.py` | Every setting, from environment variables and `.env` | Working |
 
-### Planner Output Shapes
+## 3. A request, end to end
 
-```json
-// Single tool
-{"action": "call_tool", "name": "get_weather", "args": {"place": "london"}}
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant F as Front end (TUI / chat)
+    participant C as Conversation
+    participant R as Router
+    participant H as Harness
+    participant M as Model server
+    participant P as Permission engine
+    participant T as Tool
 
-// Multiple tools in parallel
-{"action": "call_tools", "calls": [
-  {"name": "get_time_in", "args": {"place": "london"}},
-  {"name": "get_weather", "args": {"place": "london"}}
-]}
-
-// No tool — send directly to conversation model
-{"action": "final"}
+    U->>F: message
+    F->>C: respond(text)
+    C->>R: route(text)
+    R-->>C: DIRECT / WORKER / ORCHESTRATOR
+    alt DIRECT (greeting, time, date, thanks)
+        C-->>F: local reply (no model call)
+    else model task
+        C->>H: run(task, system prompt + history + message)
+        loop until a text answer (max 15 iterations)
+            H->>M: chat(messages, tools)
+            M-->>H: text and/or tool calls
+            opt tool calls
+                H->>P: allowed? approval needed?
+                P-->>H: ok / denied / declined
+                H->>T: execute(arguments)
+                T-->>H: result (truncated for the model)
+            end
+        end
+        H-->>C: final answer
+        C->>C: remember (user, tool exchange, answer)
+        C-->>F: reply
+    end
 ```
 
-### MAGI Council — Debate Mode
+1. **Routing** ([ORCHESTRATION.md](ORCHESTRATION.md)). Deterministic rules
+   always run first. Greetings, the time and the date are answered locally.
+   Everything else goes to the worker, unless it looks complex or is longer than
+   500 characters, in which case it goes to the orchestrator. `--model` or
+   `/model` forces a tier. An offline tier falls back to the other.
+2. **System prompt.** `build_system_prompt()` (`cli/session.py`) gives the model:
+   - the real OS, shell, working directory and date;
+   - the folders it may read and write;
+   - its tools and the installed skills;
+   - which tools ask for approval;
+   - rules for honesty and prompt injection.
+
+   The time is left out on purpose: a prompt that changes every minute would
+   defeat llama.cpp's prompt cache.
+3. **Agent loop** (`Harness._run`). Each model reply ends one of four ways:
+   - **tool calls:** execute them and continue;
+   - **text:** the final answer;
+   - **empty:** nudge for a visible answer, at most twice;
+   - **cut off** (`finish_reason=length`): ask it to continue, at most twice.
+
+   On the last iteration tools are switched off and the model is asked for a
+   summary, so a long task still ends with an answer.
+4. **Tool execution** (`Harness._execute_tool_calls`). Tool calls run **one
+   after another**, in the order the model gave them. For each call:
+   - a tool not offered to this task is refused, not just hidden;
+   - the registry repairs common name and argument mistakes;
+   - the permission engine checks it;
+   - the result goes back to the model, truncated to `SILVIA_TOOL_RESULT_CHARS`
+     (head and tail). The full text is saved under `.silvia/tool-output/`.
+5. **Failure handling:**
+   - transient server errors are retried;
+   - a context overflow prunes old tool output and retries once;
+   - a server that rejects tool calling is retried without tools;
+   - a model error falls back to the other tier;
+   - three failed tool calls among the last five, or the model asking to
+     escalate, move a worker task to the orchestrator (**escalation**).
+6. **History.** The chat keeps the user message, the tool calls and their
+   results (clipped to 600 characters each) and the answer. That way the next
+   turn knows what was done. History is trimmed to 60 messages.
+
+## 4. Models and inference
+
+Three model roles are defined in `inference/model_registry.py`. See
+[MODELS_AND_INFERENCE.md](MODELS_AND_INFERENCE.md).
+
+| Role | Model | Server | Port | Context |
+|---|---|---|---|---|
+| orchestrator | Ornith 1.5 35B-A3B (APEX-I-COMPACT GGUF) | PolyStrata | 8080 | 131,072 |
+| worker | LFM2.5-8B-A1B Q4_K_M | llama.cpp (`llama.exe`) | 8081 | 16,384 (`CTX_WORKER`) |
+| router | LFM2.5-350M Q8_0 | llama.cpp | 8082 | 4,096; optional, off by default |
+
+Both clients speak the OpenAI chat-completions API (`/v1/chat/completions`)
+and share one interface (`InferenceClient`: `chat`, `stream_chat`,
+`health_check`, `list_models`, `close`). `chat(on_token=...)` streams through
+`stream_completion()`. It joins streamed tool-call fragments by index and
+returns the same `CompletionResult` as a non-streamed call. So the harness
+behaves identically whether the front end streams or not.
+
+## 5. Subagents
+
+The orchestrator (not the worker) is offered the `delegate` tool. Delegating
+starts a subagent:
+- it uses one of 8 profiles ([SUBAGENTS.md](SUBAGENTS.md));
+- it runs its own harness loop with a fresh context, its profile's tool
+  allowlist, a tool-call budget and a timeout;
+- it reports back in a `<subagent-result>` block.
+
+Subagents cannot delegate further or ask the user anything (`delegate` and
+`ask_user` are denied to them). Limits: 8 running at once
+(`MAX_ACTIVE_SUBAGENTS`) and a delegation depth of 3.
+
+## 6. Tools, permissions and skills
+
+- **Tools** ([TOOLS.md](TOOLS.md)): 17 in 7 categories:
+  - filesystem: read, list, glob, grep, write, edit;
+  - process: execute, status, stop;
+  - system: `system_info`;
+  - research: `web_fetch`, `web_search`;
+  - coordination: `ask_user`, `delegate`, `tool_search`;
+  - skills: `find_skill`, `load_skill`.
+
+  The tools each model tier is offered come from `ToolRegistry.names_for_role`.
+- **Permissions** ([SECURITY.md](SECURITY.md)):
+  - the file tools are confined to `FS_READ_ROOTS` / `FS_WRITE_ROOTS`;
+  - writes to credential files are refused;
+  - recursive deletes, disk formatting and shutdown commands are blocked
+    outright;
+  - tools in `SILVIA_CONFIRM_TOOLS` (default `execute_command`) need your yes
+    whenever an interactive approver is attached.
+- **Skills** ([SKILLS.md](SKILLS.md)): `SKILL.md` files (YAML front matter plus
+  instructions). They are listed in the system prompt and loaded on demand with
+  `load_skill`. A skill is only text for the model: it cannot change tools or
+  permissions.
+
+## 7. Front ends: CLI and TUI
 
 ```mermaid
 flowchart TB
-    Q[Question] --> SA[SARASWATI phi4-mini-reasoning temp=0.2]
-    Q --> LA[LAKSHMI gemma2:2b temp=0.4]
-    Q --> DU[DURGA qwen2.5:3b temp=0.8]
-    SA --> CH[Chair phi4-mini-reasoning consensus]
-    LA --> CH
-    DU --> CH
-    CH --> ANS[Final answer]
-```
-
----
-
-## Voice Pipeline
-
-```mermaid
-sequenceDiagram
-    participant MIC as Microphone
-    participant VAD as Silero VAD
-    participant WW as Wake Word Detector
-    participant STT as STT Provider
-    participant CORE as SILVIA Core
-    participant TTS as TTS Provider
-    participant SPK as Speaker
-
-    loop always listening
-        MIC->>VAD: raw audio
-        VAD->>WW: speech detected
+    subgraph core [Core: no UI code]
+      H[Harness] -->|emit| B[(EventBus)]
+      AM[AgentManager] -->|emit| B
+      PE[PermissionEngine] -->|emit| B
+      C[Conversation] -->|emit route| B
     end
-    WW-->>CORE: Hey SILVIA detected
-    CORE->>MIC: capture utterance
-    VAD-->>CORE: silence = end of speech
-    CORE->>STT: audio bytes
-    STT-->>CORE: transcribed text
-    CORE->>CORE: process command
-    CORE->>TTS: response text
-    TTS-->>SPK: audio
+    B -->|subscribe| LS[tui/state.py LiveState]
+    LS --> APP[tui/app.py SilviaTUI]
+    APP --> PT[prompt_toolkit layout<br/>live area · selector · input · status bar]
+    APP --> RICH[Rich rendering → scrollback]
+    PE <-->|set_approver| APP
+    C <--> APP
+    C <--> PLAIN[cli/session.py ChatSession<br/>plain REPL]
 ```
 
-**Provider selection:**
+- `silvia/cli/main.py`: the `silvia` command (argparse). It covers every
+  subcommand ([CLI_REFERENCE.md](CLI_REFERENCE.md)).
+- `Conversation`: shared by both chat front ends. It holds routing, history,
+  the model override and compaction.
+- **Plain chat** (`ChatSession`): line-based. It is used for pipes,
+  `TERM=dumb`, `--plain`, `--stream` and `SILVIA_PLAIN=1`.
+- **TUI** (`silvia/tui/`): prompt_toolkit in non-full-screen mode.
+  - Finished items are printed once into the terminal's own scrollback.
+  - Only the bottom of the screen is redrawn: the live area, the
+    approval/menu selector, the input and the status bar.
+  - It is a pure consumer of events. Removing it changes nothing in the core.
 
-```
-SPEACHES_URL set? → Speaches (faster-whisper-large-v3-turbo + Kokoro TTS)
-               NO → local Whisper (base) + Piper TTS
-```
+**Event bus** (`silvia/events.py`): synchronous, in-process and best effort.
+A failing subscriber is logged and ignored, and with no subscribers `emit` is
+a no-op. Every event carries a `source`: `"main"`, or a subagent's id taken
+from a context variable. That is how the TUI indents subagent activity.
 
----
-
-## Hardware Board Architecture
-
-### Entity Relationships
-
-```mermaid
-erDiagram
-    hw_inventory {
-        text id PK
-        text name
-        text category
-        int quantity
-        text status
-        int reorder_threshold
-    }
-
-    hw_projects {
-        text id PK
-        text name
-        text status
-        text priority
-    }
-
-    hw_project_parts {
-        text project_id FK
-        text part_id FK
-        int quantity_required
-        text acceptable_substitutes
-    }
-
-    hw_orders {
-        text id PK
-        text part_name
-        text vendor
-        int quantity
-        text status
-        text date_received
-    }
-
-    hw_projects ||--o{ hw_project_parts : "requires"
-    hw_inventory ||--o{ hw_project_parts : "used in"
-```
-
-### Hardware Assistant Routing
-
-```mermaid
-flowchart TD
-    MSG[User message] --> PA{pending_action?}
-    PA -->|confirm| EX[execute]
-    PA -->|cancel| CX[cancelled]
-    PA -->|no| CHECK[Route checks in order]
-
-    CHECK --> B1{"blocked/buildable\nquery?"}
-    B1 -->|yes| R1[project readiness functions]
-    B1 -->|no| B2{"missing parts?"}
-    B2 -->|yes| R2[_missing_parts]
-    B2 -->|no| B3{"can I build X?"}
-    B3 -->|yes| R3[_build_readiness]
-    B3 -->|no| B4{"requirements for X?"}
-    B4 -->|yes| R4[_show_project]
-    B4 -->|no| B5{"procurement\nquery?"}
-    B5 -->|recommendations| R5[_show_recommendations]
-    B5 -->|low stock| R6[_show_low_stock]
-    B5 -->|after delivery| R7[_after_delivery_readiness]
-    B5 -->|no| B6{"order queries?"}
-    B6 -->|yes| R8[_show_orders]
-    B6 -->|no| B7{"project list?"}
-    B7 -->|yes| R9[_show_projects]
-    B7 -->|no| B8{inventory\nquery?}
-    B8 -->|yes| R10[_show_inventory]
-    B8 -->|no| PM[plan_mutation]
-    PM -->|matched| PV[preview + pending_action]
-    PM -->|no match| HLP[help message]
-```
-
----
-
-## Node Registry Architecture
-
-```mermaid
-graph LR
-    subgraph DB["Database"]
-        N[nodes table]
-        S[node_services table]
-        C[service_capabilities table]
-        W[watch_alerts table]
-    end
-
-    subgraph Loops["Background Loops"]
-        AP[Agent Poll 30s]
-        PP[Probe Loop 5min]
-        WL[Watch Officer 30s]
-    end
-
-    subgraph Agent["silvia-agent nodes"]
-        A1[node with agent_url]
-        A2[GET /metrics]
-    end
-
-    subgraph Passive["Passive nodes"]
-        P1[node with hostname only]
-        P2[DNS + Tailscale + ping]
-    end
-
-    N --> AP
-    N --> PP
-    AP --> A1
-    A1 --> A2
-    A2 -->|telemetry| N
-    PP --> P1
-    P1 --> P2
-    P2 -->|status update| N
-    N --> WL
-    WL -->|threshold exceeded| W
-    W -->|WebSocket| FE[Frontend]
-```
-
----
-
-## Database Schema
-
-All tables in `data/cmdctr.db`. Created automatically, migrated safely with `ALTER TABLE ADD COLUMN`.
-
-| Table | Purpose |
+| Event kinds | Emitted by |
 |---|---|
-| `nodes` | Node registry with telemetry |
-| `node_services` | Services on each node |
-| `service_capabilities` | Capabilities per service |
-| `watch_alerts` | Watch Officer alert log |
-| `tasks` | Personal task list |
-| `reminders` | Timed reminders with escalation |
-| `calendar_events` | Calendar |
-| `projects` | Mission Control project registry |
-| `conversation_memory` | Semantic memory (text + embedding) |
-| `hw_inventory` | Hardware component inventory |
-| `hw_projects` | Hardware build projects |
-| `hw_project_parts` | BOM links (project ↔ component) |
-| `hw_orders` | Procurement orders |
-| `hw_imports` | BOM/inventory import log |
-| `locations` | Trusted filesystem locations |
-| `app_registry` | Discovered applications |
-| `launch_preferences` | Open-target preferences |
-| `scheduled_tasks` | Hermes cron tasks |
+| `turn_start`, `turn_end`, `model_call`, `token`, `model_result`, `tool_call`, `tool_result`, `notice`, `fallback`, `escalation` | harness |
+| `subagent_spawn`, `subagent_status`, `subagent_result` | agent manager |
+| `permission` | permission engine |
+| `route` | Conversation |
 
----
+## 8. Benchmark and meta-harness
 
-## Background Loops
+- **Benchmark** ([BENCHMARKING.md](BENCHMARKING.md)): 36 tasks in 13
+  categories, run against the live repository and the real model servers.
+  - Grading checks what actually happened: the tools called, the files written,
+    the tools that must not succeed. Reply text is only part of it.
+  - Results are JSON files in `benchmark_results/`, and two runs can be compared.
+- **Meta-harness** ([META_HARNESS.md](META_HARNESS.md)): a prototype loop. It
+  runs a baseline benchmark, proposes one `config.py` override (with a model,
+  or by a heuristic), re-runs the benchmark, and accepts the change at +2
+  points. Promotion is in-memory only and does not persist (see that page).
 
-All run as `asyncio` tasks from `backend/app/core/application.py`:
+## 9. Data and files
 
-| Loop | Interval | Purpose |
+| What | Where (development checkout) | Setting |
 |---|---|---|
-| Agent poll | 30s | Fetch live telemetry from silvia-agent nodes |
-| Node probe | 5 min | DNS/Tailscale/ping verification for passive nodes |
-| Watch Officer | 30s | Evaluate threshold rules, emit alerts, push WebSocket |
-| Reminder checker | 60s | Due reminders, escalation (24h → warning, 72h → critical) |
-| Scheduled task runner | 60s | Execute due Hermes tasks |
-| RSS ingestor | 15 min | Pull world intelligence RSS feeds |
+| Code | `silvia/` | none |
+| Home (config, skills, data) | repository root | `SILVIA_HOME` |
+| Configuration | `<home>/.env` (shared with the backend) | environment variables |
+| User skills | `<home>/.agents/skills/` | `SILVIA_SKILLS_DIR` |
+| Built-in skills | `silvia/skills/examples/` | none |
+| Runtime data | `<home>/.silvia/`: `tool-output/`, `background/`, `chat_history`, `tui.log` | `SILVIA_RUNTIME_DIR` |
+| Benchmark results | `<home>/benchmark_results/` | none |
+| Meta-harness history | `<home>/.meta_harness/` | none |
+| Model files | `~/.cache/llama` (llama.exe) and PolyStrata's data folder | `LLAMA_CACHE`, `POLYSTRATA_DATA` |
+
+## 10. Design decisions
+
+- **Deterministic where possible.** Time, date and greetings are answered
+  without a model. Hardware questions use a read-only `system_info` tool
+  instead of prompt hints, which the 8B worker followed unreliably.
+- **Enforce, don't ask nicely.** Permissions and tool allowlists are checked
+  in code at execution time. The system prompt is not the enforcement.
+- **Small-model aware.** The worker has a 16k window and is sensitive to
+  system-prompt length and layout, so it is not offered `delegate`. Task hints
+  live in tool descriptions, and tool output is truncated head and tail. The
+  context budget leaves 15% in reserve.
+- **UI as a consumer.** Core modules emit events and never import UI code.
+  Streaming gives the same result as non-streaming.
+- **Ideas from OpenCode, not code.** Several harness behaviours were adapted
+  from OpenCode (MIT), used read-only as a reference: reply classification,
+  tool-name repair, output truncation, the compaction trigger. The record is
+  [OPENCODE_HARNESS_COMPARISON.md](../OPENCODE_HARNESS_COMPARISON.md).
+- **Separate processes.** Model servers have their own lifecycle.
+  `silvia models serve` only launches them, and SILVIA has no background
+  service of its own (`silvia server` says so).
