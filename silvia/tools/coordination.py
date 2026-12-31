@@ -24,7 +24,42 @@ async def ask_user(question: str, choices: Optional[list[str]] = None) -> str:
         answer = await loop.run_in_executor(None, lambda: input(prompt).strip())
         return answer
     except (EOFError, OSError):
-        return "(non-interactive — no user input available)"
+        # Fail loudly: a made-up "answer" would be treated as the user's reply.
+        raise RuntimeError(
+            "No user is available to answer (non-interactive run). Decide using sensible "
+            "defaults and state your assumption, or put the question in your final answer."
+        )
+
+
+# ── delegate ─────────────────────────────────────────────────────────────────
+
+async def delegate(agent: str, task: str, context: str = "") -> str:
+    """Run a subagent synchronously and return its report."""
+    from silvia.orchestration.agent_manager import AGENT_PROFILES, get_agent_manager
+    if agent not in AGENT_PROFILES:
+        raise ValueError(f"Unknown agent '{agent}'. Available: {', '.join(AGENT_PROFILES)}")
+    mgr = get_agent_manager()
+    agent_id = mgr.spawn_agent(agent, task, context=context)
+    try:
+        report = await mgr.run_agent(agent_id)
+        state = "completed"
+    except Exception as e:
+        report, state = f"The subagent failed: {e}", "failed"
+    s = mgr._sessions.get(agent_id)
+    calls = len(s.task.tool_calls) if s else 0
+    return (f'<subagent-result agent="{agent}" id="{agent_id}" state="{state}" tool_calls="{calls}">\n'
+            f"{report}\n</subagent-result>")
+
+
+def _delegate_description() -> str:
+    from silvia.orchestration.agent_manager import AGENT_PROFILES
+    agents = "; ".join(f"{k}: {v.system_instructions.split('.')[0]}" for k, v in AGENT_PROFILES.items())
+    return (
+        "Hand a self-contained piece of work to a subagent and get its report back. "
+        "The subagent starts with a fresh context: put everything it needs (paths, "
+        "goals, constraints) in task. Use it for broad searches or independent "
+        "sub-tasks, not for one quick lookup you can do yourself. Agents: " + agents
+    )
 
 
 # ── tool_search ───────────────────────────────────────────────────────────────
@@ -86,6 +121,23 @@ def register_all(registry) -> None:
         handler=ask_user,
         category="coordination",
         tags=["user", "clarify", "approve", "ask"],
+    ))
+    registry.register(ToolDefinition(
+        name="delegate",
+        description=_delegate_description(),
+        parameters={
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "description": "Agent profile name"},
+                "task": {"type": "string", "description": "Complete instructions for the subagent"},
+                "context": {"type": "string", "default": "", "description": "Extra background, e.g. file contents"},
+            },
+            "required": ["agent", "task"],
+        },
+        handler=delegate,
+        timeout_seconds=900,
+        category="coordination",
+        tags=["agent", "subagent", "delegate", "parallel"],
     ))
     registry.register(ToolDefinition(
         name="tool_search",

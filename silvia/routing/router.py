@@ -36,8 +36,21 @@ class RouteDecision:
 
 # ── Deterministic rule-based router ──────────────────────────────────────────
 
+# "how are you", "how r u", "what's up", "sup", "how's it going" — optionally
+# after a greeting ("hey, how are you?"). The small worker model can't be
+# talked out of answering these with a self-introduction, so answer locally.
+SMALL_TALK_PATTERN = re.compile(
+    r"^\s*((hi|hello|hey|yo)[\s,!]*)?"
+    r"(how\s*(are|r)\s*(you|u|ya)(\s+doing)?|how'?s\s+it\s+going|wh?at'?s\s*up|sup)"
+    r"([\s,]+(silvia|there|today|man|bro))?[\s?!.]*$",
+    re.I,
+)
+
 _DIRECT_PATTERNS = [
-    re.compile(r"^\s*(hi|hello|hey|howdy|greetings)\b[\s\w,!?]*$", re.I),
+    SMALL_TALK_PATTERN,
+    # A bare greeting, optionally addressing someone ("hey silvia") — but not
+    # "hello, can you read main.py", which needs a model.
+    re.compile(r"^\s*(hi|hello|hey|howdy|greetings|yo)([\s,]+(there|silvia|all|everyone|friend))?[\s!?.,]*$", re.I),
     re.compile(r"^\s*good\s+(morning|afternoon|evening)\b[\s!?.,]*$", re.I),
     re.compile(r"^\s*what\s+(time|date)\s+is\s+it", re.I),
     re.compile(r"^\s*thank(s|\s+you)[\s!.]*$", re.I),

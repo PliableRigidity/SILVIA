@@ -181,7 +181,16 @@ async def finish_with_results(
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(OLLAMA_CHAT_URL, json=payload)
             resp.raise_for_status()
-        return resp.json().get("message", {}).get("content", "").strip() or "Task completed."
+        content = resp.json().get("message", {}).get("content", "").strip()
+        if content:
+            return content
+        # Phase 6H: never fabricate a confident "Task completed." when synthesis
+        # produced nothing. Report the raw evidence truthfully instead.
+        results_text = "\n".join(f"- {r['tool']}: {r['result']}" for r in tool_results)
+        return (
+            "I ran the steps but couldn't confirm a final result. Here is what each "
+            f"step returned:\n{results_text}"
+        )
     except Exception:
         results_text = "\n".join(f"- {r['tool']}: {r['result']}" for r in tool_results)
         return f"Task results:\n{results_text}"

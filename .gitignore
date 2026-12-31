@@ -43,3 +43,9 @@ data/*.db-wal
 # OS
 .DS_Store
 Thumbs.db
+
+# SILVIA runtime data and benchmark output
+.silvia/
+benchmark_results/
+.meta_harness/
+silvia/benchmark/fixtures/

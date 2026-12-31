@@ -49,6 +49,10 @@ class ToolCallRecord:
     result: Any
     success: bool
     duration_ms: float
+    error: Optional[str] = None
+    # True when the call itself was malformed (unknown tool, bad arguments),
+    # as opposed to a valid call whose execution failed.
+    invalid: bool = False
 
 
 @dataclass
@@ -67,6 +71,10 @@ class Task:
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     files_modified: list[str] = field(default_factory=list)
     model_calls: int = 0
+    # Token accounting (as reported by the inference server).
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    peak_prompt_tokens: int = 0
     escalated: bool = False
     verification_passed: Optional[bool] = None
     metadata: dict[str, Any] = field(default_factory=dict)

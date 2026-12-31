@@ -23,10 +23,21 @@ from backend.app.services.capability_verification import (
     guard_llm_fallback,
 )
 from backend.app.services.conversation_state import ConversationState, detect_opener, route_social
-from backend.app.services.persona import build_system_prompt, is_builder_topic
+from backend.app.services.persona import build_system_prompt, is_builder_topic, set_capri_persona, capri_overlay, active_capri, capri_conv_base, capri_conv_examples  # noqa: E501  [V3/V3.7 Capri persona hook — see research/v3-capri-personality.md, v3-7-personality-fidelity.md]
 from backend.app.services.speech_sanitizer import sanitize_for_speech
 from backend.app.services.system_control_service import SystemControlService
 from backend.app.services.web_service import WebIntelligenceService
+from backend.app.orchestration.tracing import record_trace
+from backend.app.orchestration.task_context import (
+    get_current_task,
+    reset_current_task,
+    set_current_task,
+)
+from backend.app.orchestration.task_interpreter import attach_planner_decision, interpret_request
+from backend.app.orchestration.capability_registry import get_capability_registry
+from backend.app.orchestration.authoritative_router import build_authoritative_route
+from backend.app.orchestration.task_models import ExecutionOutcome, OutcomeStatus
+from pydantic import ValidationError
 from backend.app.tools.planner import plan
 from backend.app.tools.stock_tool import get_stock_price
 from backend.app.tools.time_tool import (
@@ -51,7 +62,8 @@ _REMEMBER_RE = re.compile(
     r"(?:remember that|note that|my (?P<key>\w+) is)\s+(?P<value>.+)",
     re.I,
 )
-_RECALL_RE = re.compile(r"what(?:'s| is) my (\w+)", re.I)
+_RECALL_RE = re.compile(r"what(?:'s| is) my ([\w\s]+?)\s*\??$", re.I)
+_DEICTIC_REMEMBER_RE = re.compile(r"^(?:remember|save|note|store)\s+(this|that|it)\s*\.?$", re.I)
 
 # Statement-intent: the user asserts a belief about a node's state.
 # SILVIA verifies it instead of replying with empty acknowledgement.
@@ -432,6 +444,7 @@ class ConversationService:
 
     async def handle(self, request: AssistantRequest) -> AssistantResponse:
         started = time.perf_counter()
+        set_capri_persona(request.metadata)  # V3 Capri persona hook (no-op unless persona=="capri")
 
         def _stamp(response: AssistantResponse) -> AssistantResponse:
             response.processing_time_ms = (time.perf_counter() - started) * 1000
@@ -455,12 +468,24 @@ class ConversationService:
 
         # ── Command Router v2: classify before execution ────────────────────
         _raw_q = strip_wake_prefix(request.query.strip())
+        record_trace("input.normalized", normalized_input=_raw_q)
         _route = classify(_raw_q)
+        record_trace(
+            "route.classified",
+            category=_route.category,
+            owner=_route.owner,
+            confidence=_route.confidence,
+            intents=_route.intents,
+        )
         log_route(_route)
         await self._emit_tool(
             "[ROUTING]",
             f"Category={_route.category} Owner={_route.owner} Confidence={_route.confidence}%",
         )
+
+        # ── Phase 5: authoritative route (one decision per request) ──────────
+        _auth_route = self._build_auth_route(request)
+        # ─────────────────────────────────────────────────────────────────────
 
         # "show command routing" / "show last route" — display classification log
         if _route.owner == "RoutingLog":
@@ -819,7 +844,19 @@ class ConversationService:
         # ── Social Conversation Engine ─────────────────────────────────────────
         # Runs BEFORE all tool routing. Social messages bypass every tool,
         # every planner call, and Hermes entirely. Conversation is first-class.
-        _quick_reply, _social_goal = route_social(_raw_q)
+        # Phase 5: an explicit operational command (authoritative intent is
+        # desktop_control / web_research) must never be stolen by social routing.
+        _quick_reply, _social_goal = (None, None)
+        if not _auth_route.is_operational:
+            # V3.7: when the Capri persona is active, skip the hardcoded quick replies so
+            # greetings/banter reach the LLM character path instead of a generic canned line.
+            _quick_reply, _social_goal = route_social(_raw_q, allow_quick=active_capri() is None)
+        else:
+            record_trace(
+                "social.skipped",
+                reason="authoritative_operational_intent",
+                intent=_auth_route.intent,
+            )
 
         if _quick_reply is not None:
             _persist(_quick_reply)
@@ -871,8 +908,18 @@ class ConversationService:
         # Operational path — only messages that passed the social engine reach here.
         command_response = await self._handle_local_command(request)
         if command_response is not None:
+            record_trace("handler.won", handler="local_command_dispatcher")
             _persist(command_response.answer)
             return _stamp(command_response)
+
+        # ── Phase 5: authoritative operational gate ──────────────────────────
+        # Migrated families (desktop control) and refusal-to-guess clarifications
+        # are owned here, so no later regex/LLM layer can reinterpret them.
+        _auth_op = await self._authoritative_operational(_auth_route, request)
+        if _auth_op is not None:
+            _persist(_auth_op.answer)
+            return _stamp(_auth_op)
+        # ─────────────────────────────────────────────────────────────────────
 
         use_web = False
 
@@ -882,17 +929,30 @@ class ConversationService:
             if is_multistep(_raw_q):
                 exec_response = await self.execution_engine.run(_raw_q, request)
                 if exec_response is not None:
+                    record_trace("handler.won", handler="execution_engine")
                     _persist(exec_response.answer)
                     return _stamp(exec_response)
 
-        # Web search gated by Command Router — only fires when classified as web_search
-        use_web = _route.category == "web_search" or request.metadata.get("use_web") is True
+        # Web search gated by Command Router + authoritative web intent.
+        use_web = (
+            _route.category == "web_search"
+            or request.metadata.get("use_web") is True
+            or _auth_route.force_web
+        )
         tool_decision = await plan(_raw_q, allow_web=use_web)
+        record_trace("planner.decision", decision=tool_decision, allow_web=use_web)
         if tool_decision.get("action") in ("call_tool", "call_tools"):
             tool_response = await self._execute_plan(tool_decision, request)
             if tool_response is not None:
+                record_trace("handler.won", handler="planner_tool")
                 _persist(tool_response.answer)
                 return _stamp(tool_response)
+            record_trace(
+                "fallback.transition",
+                source="planner_tool",
+                target="web" if use_web else "llm_guard",
+                reason="tool_plan_returned_none",
+            )
 
         # ── Anti-hallucination guard (LLM fallback) ────────────────────────
         # Last chance to refuse before the LLM generates a free-text answer.
@@ -900,6 +960,7 @@ class ConversationService:
         # refuse rather than letting the LLM fabricate an answer.
         _llm_guard = guard_llm_fallback(_raw_q, self._verification)
         if _llm_guard is not None:
+            record_trace("verification.llm_guard", status="blocked", query=_raw_q)
             await self._emit_tool(
                 "[VERIFICATION] LLM guard",
                 f"Blocked LLM fabrication: {_raw_q}",
@@ -918,6 +979,7 @@ class ConversationService:
         sources = []
 
         if use_web and self.web_service is not None:
+            record_trace("handler.won", handler="web_grounded_generation")
             search_response = await self.web_service.search(
                 SearchRequest(
                     query=_raw_q,
@@ -930,6 +992,7 @@ class ConversationService:
                 _raw_q, sources, voice=bool(request.metadata.get("voice"))
             )
         else:
+            record_trace("handler.won", handler="operational_llm")
             if self.memory_service:
                 history = self.memory_service.get_ollama_messages(request.session_id, limit=10)
             self.state.note_query(_raw_q, None, is_builder=is_builder_topic(_raw_q))
@@ -967,28 +1030,187 @@ class ConversationService:
             payload={"suggested_mode": "conversation", "speech_text": sanitize_for_speech(answer)},
         )
 
+    def _build_auth_route(self, request: AssistantRequest):
+        """Phase 5: compute the single authoritative route for this request."""
+        task = get_current_task()
+        if task is None:
+            task = interpret_request(request)
+        route = build_authoritative_route(task)
+        record_trace("authoritative.route", **route.trace_fields())
+        return route
+
+    async def _authoritative_operational(
+        self, route, request: AssistantRequest
+    ) -> AssistantResponse | None:
+        """Phase 5 operational gate.
+
+        Returns a response when authoritative routing owns the request (a migrated
+        family or a refusal-to-guess clarification); returns ``None`` to defer to
+        the scoped legacy adapter.  It never re-runs the competing router stack.
+        """
+        if route.clarification_required:
+            record_trace("handler.won", handler="authoritative_clarification")
+            return self._simple_response(
+                "Which one?",
+                route.clarification_prompt or "Please clarify which item you mean.",
+            )
+        if route.owned:
+            record_trace(
+                "authoritative.dispatch",
+                capability=route.selected_capability,
+                plan=route.selected_plan,
+            )
+            # Phase 8: a multi-step owned plan runs through the deterministic
+            # dependency-aware executor so sequential/independent/partial-failure
+            # semantics are honoured rather than flattened.
+            task = get_current_task() or interpret_request(request)
+            launch_steps = [s for s in task.plan.steps if s.action == "launch_application"]
+            if len(launch_steps) > 1:
+                multi = await self._execute_task_plan(task.plan, request)
+                if multi is not None:
+                    record_trace("handler.won", handler="authoritative_route")
+                    return multi
+            resp = await self._execute_plan(route.selected_plan, request)
+            if resp is not None:
+                record_trace("handler.won", handler="authoritative_route")
+                return resp
+            record_trace(
+                "fallback.transition",
+                source="authoritative_route",
+                target="legacy_adapter",
+                reason="owned_plan_returned_none",
+            )
+        return None
+
+    async def _execute_task_plan(self, plan, request):
+        """Phase 8: run a validated multi-step TaskPlan and render a truthful result."""
+        from backend.app.orchestration.task_executor import (
+            PlanValidationError,
+            execute_task_plan,
+        )
+        try:
+            result = await execute_task_plan(self, plan, request)
+        except PlanValidationError as exc:
+            record_trace("plan.validation_failed", code=exc.code, error=exc.message,
+                         step_id=exc.step_id)
+            return self._simple_response(
+                "Invalid Plan",
+                f"I couldn't run that as a multi-step task ({exc.code}): {exc.message}",
+            )
+        resp = self._simple_response("Assistant Response", result.answer)
+        resp.payload = dict(resp.payload)
+        resp.payload["task_status"] = result.task_status.value
+        resp.payload["steps"] = result.steps
+        resp.payload["verification_summary"] = result.verification_summary
+        status = result.task_status.value
+        if status == "partial_failure":
+            resp.confidence = 0.4
+        elif status in ("failed", "blocked"):
+            resp.confidence = 0.0
+            resp.payload["execution_failed"] = True
+        return resp
+
     async def _execute_plan(
+        self, decision: dict, request: AssistantRequest
+    ) -> AssistantResponse | None:
+        task = get_current_task()
+        token = None
+        if task is None:
+            task = interpret_request(request)
+            token = set_current_task(task)
+        attach_planner_decision(task, decision)
+        self._current_task = task
+        record_trace("task.plan_ready", plan=task.plan.model_dump(mode="json"))
+        canonical_decision = decision
+        if decision.get("action") == "call_tool" and task.plan.steps:
+            step = task.plan.steps[0]
+            canonical_decision = {
+                **decision,
+                "name": step.action,
+                "args": step.arguments,
+            }
+        elif decision.get("action") == "call_tools":
+            canonical_decision = {
+                **decision,
+                "calls": [
+                    {"name": step.action, "args": step.arguments}
+                    for step in task.plan.steps
+                ],
+            }
+        try:
+            return await self._execute_plan_impl(canonical_decision, request)
+        finally:
+            if token is not None:
+                reset_current_task(token)
+
+    async def _execute_plan_impl(
         self, decision: dict, request: AssistantRequest
     ) -> AssistantResponse | None:
         self._current_intent = request.query  # propagated to ledger via _run_tool
         self._current_session_id = request.session_id  # for approval manager
         action = decision.get("action")
+        calls = (
+            [{"name": decision.get("name", ""), "args": decision.get("args", {})}]
+            if action == "call_tool"
+            else decision.get("calls", []) if action == "call_tools" else []
+        )
+        record_trace("plan.execution_started", action=action, calls=calls)
 
         if action == "call_tool":
             return await self._run_tool(decision.get("name", ""), decision.get("args", {}))
 
         if action == "call_tools":
+            # Phase 6I: preserve a structured outcome per action and never flatten
+            # mixed success/failure into one success message.
             parts: list[str] = []
             sources = []
+            steps: list[dict] = []
+            succeeded = 0
+            failed = 0
             for call in decision.get("calls", []):
-                result = await self._run_tool(call.get("name", ""), call.get("args", {}))
-                if result:
+                cname = call.get("name", "")
+                result = await self._run_tool(cname, call.get("args", {}))
+                is_failure = result is None or bool(
+                    getattr(result, "payload", {}).get("execution_failed")
+                )
+                if result is not None:
                     parts.append(result.answer)
                     sources.extend(result.sources)
-            if parts:
-                resp = self._simple_response("Assistant Response", self._combine_tool_answers(parts))
-                resp.sources = sources
-                return resp
+                if is_failure:
+                    failed += 1
+                    steps.append({"target": cname, "status": "failed"})
+                else:
+                    succeeded += 1
+                    steps.append({"target": cname, "status": "succeeded"})
+
+            if not steps:
+                return None
+
+            overall = (
+                "succeeded" if failed == 0
+                else "failed" if succeeded == 0
+                else "partial_failure"
+            )
+            record_trace("aggregate.execution", overall_status=overall, steps=steps)
+
+            if not parts:
+                return self._failure_response(
+                    "multi-step action", f"all {failed} action(s) failed"
+                )
+
+            answer = self._combine_tool_answers(parts)
+            if overall == "partial_failure":
+                answer += f" (Note: {failed} of {len(steps)} actions failed.)"
+            resp = self._simple_response("Assistant Response", answer)
+            resp.sources = sources
+            resp.payload = dict(resp.payload)
+            resp.payload["overall_status"] = overall
+            resp.payload["steps"] = steps
+            if overall == "partial_failure":
+                resp.confidence = 0.4
+            elif overall == "failed":
+                resp.confidence = 0.0
+            return resp
 
         return None
 
@@ -997,6 +1219,184 @@ class ConversationService:
             await self.event_service.emit(title, detail, level)
 
     async def _run_tool(self, name: str, args: dict) -> AssistantResponse | None:
+        """Trace the legacy tool contract without changing its return semantics."""
+        capability = get_capability_registry().resolve(name)
+        canonical_name = capability.name if capability else name
+        record_trace(
+            "tool.selected",
+            name=name,
+            canonical_name=canonical_name,
+            args=args,
+            verification_policy=capability.verifier_policy if capability else None,
+            registry_source="capability_registry" if capability else "legacy_tool_adapter",
+            alias_used=name if capability and name != canonical_name else None,
+            risk=capability.risk if capability else None,
+            fallback_to_legacy=capability is None,
+            legacy_tool_name=name if capability is None else None,
+        )
+        started = time.perf_counter()
+        try:
+            if capability is not None:
+                try:
+                    validated = get_capability_registry().validate(name, args)
+                    record_trace(
+                        "capability.executor_started",
+                        capability_name=canonical_name,
+                        validated_arguments=validated.model_dump(mode="json"),
+                        risk=capability.risk,
+                        fallback_to_legacy=False,
+                    )
+                    execution = await get_capability_registry().execute(self, name, args)
+                    if execution.error:
+                        self._last_tool_ok = False
+                        response = self._simple_response(
+                            "Capability Failed",
+                            f"{canonical_name} failed: {execution.error}",
+                        )
+                    else:
+                        response = execution.response
+                    record_trace(
+                        "capability.executor_completed",
+                        status="error" if execution.error else "returned",
+                        capability_name=canonical_name,
+                        result_contract=execution.success_contract,
+                        verification_policy=execution.verification_policy,
+                        executor_returned=execution.executor_returned,
+                        legacy_success_signal=execution.legacy_success_signal,
+                        error=execution.error,
+                        fallback_to_legacy=False,
+                    )
+                except ValidationError as exc:
+                    self._last_tool_ok = False
+                    response = self._simple_response(
+                        "Invalid Tool Arguments",
+                        f"Arguments for {canonical_name} did not match its schema: {exc.errors(include_url=False)}",
+                    )
+            else:
+                response = await self._run_tool_impl(name, args)
+        except Exception as exc:
+            # Phase 6: a selected tool that raises becomes a truthful, structured
+            # failure response — never a silent None that falls through to chat,
+            # and never an unhandled 500. The trace still records the exception so
+            # it stays distinguishable from a no-op None.
+            self._last_tool_ok = False
+            err = f"{type(exc).__name__}: {exc}"
+            outcome = ExecutionOutcome.failed(
+                capability=canonical_name,
+                error_code="TOOL_EXECUTION_ERROR",
+                error_message=err,
+            )
+            record_trace(
+                "tool.completed",
+                status="exception",
+                name=name,
+                canonical_name=canonical_name,
+                args=args,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+                error=err,
+                outcome_status=outcome.status.value,
+                error_code=outcome.error_code,
+            )
+            self._attach_outcome(outcome)
+            return self._failure_response(canonical_name, err)
+
+        outcome = self._outcome_from_response(canonical_name, response)
+        # Phase 6: a response produced by a failed execution carries an explicit
+        # failure marker so no downstream layer (aggregation, renderer, Hermes)
+        # can mistake it for success.
+        if response is not None and outcome.status == OutcomeStatus.FAILED:
+            response.payload = dict(response.payload)
+            response.payload["execution_failed"] = True
+            response.payload.setdefault(
+                "error", outcome.error_message or "the action reported failure"
+            )
+        record_trace(
+            "tool.completed",
+            status="response" if response is not None else "none",
+            name=name,
+            canonical_name=canonical_name,
+            args=args,
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            legacy_tool_ok=getattr(self, "_last_tool_ok", None),
+            response_title=response.title if response is not None else None,
+            outcome_status=outcome.status.value,
+        )
+        # ── Phase 7: postcondition verification (registry capabilities) ──────
+        if capability is not None:
+            from backend.app.orchestration.verification import (
+                apply_verification_language,
+                verify_execution,
+            )
+            if response is not None and outcome.status == OutcomeStatus.SUCCEEDED:
+                verification = await verify_execution(self, canonical_name, response, args)
+                record_trace("verification.completed", **verification.trace_fields())
+                response = apply_verification_language(response, verification)
+                outcome.verification_status = verification.status.value
+                outcome.verification_evidence = verification.evidence
+            else:
+                record_trace(
+                    "verification.policy",
+                    capability=canonical_name,
+                    verification_policy=get_capability_registry().verification_requirement(
+                        canonical_name
+                    ),
+                )
+        # ─────────────────────────────────────────────────────────────────────
+        self._attach_outcome(outcome)
+        return response
+
+    def _outcome_from_response(self, capability: str, response) -> ExecutionOutcome:
+        """Classify a legacy/registry tool result into a structured outcome.
+
+        A returned response with ``_last_tool_ok`` False is a truthful failure; a
+        response with no explicit signal is "executor returned" (the declared
+        legacy success contract); a ``None`` is "not handled here" (unknown), never
+        a disguised failure.
+        """
+        from backend.app.orchestration.task_models import ExecutionOutcome as _EO
+        ok = getattr(self, "_last_tool_ok", None)
+        if response is None:
+            return _EO.unknown(capability=capability)
+        if ok is False:
+            return _EO.failed(
+                capability=capability,
+                error_code="TOOL_REPORTED_FAILURE",
+                error_message=response.answer if hasattr(response, "answer") else None,
+                raw_result=getattr(response, "title", None),
+            )
+        return _EO.succeeded_outcome(
+            capability=capability,
+            raw_result=getattr(response, "title", None),
+        )
+
+    def _attach_outcome(self, outcome) -> None:
+        """Attach the structured outcome to the active typed task step, if any."""
+        try:
+            task = get_current_task()
+            if task is None or not task.plan.steps:
+                return
+            for step in task.plan.steps:
+                if step.outcome is None:
+                    step.outcome = outcome
+                    return
+            task.plan.steps[-1].outcome = outcome
+        except Exception:  # pragma: no cover - diagnostics only
+            pass
+
+    def _failure_response(self, capability: str, error: str) -> AssistantResponse:
+        """A truthful failure response for a tool that was attempted but failed."""
+        label = capability.replace("_", " ")
+        resp = self._simple_response(
+            "Action Failed",
+            f"I couldn't complete the {label} action. It failed with: {error}",
+        )
+        resp.confidence = 0.0
+        resp.payload = dict(resp.payload)
+        resp.payload["execution_failed"] = True
+        resp.payload["error"] = error
+        return resp
+
+    async def _run_tool_impl(self, name: str, args: dict) -> AssistantResponse | None:
         logger.info("[TOOL] invoking tool=%r args=%r", name, args)
         self._last_tool_ok = True
 
@@ -1143,51 +1543,6 @@ class ConversationService:
                     )
 
             # ── Node tools ──────────────────────────────────────────────────
-            if name == "get_node_ip":
-                node_name = args.get("node", "").strip()
-                await self._emit_tool("[TOOL] get_node_ip", f"Looking up IP: {node_name}")
-                from backend.app.tools.node_tool import resolve_node_ip
-                result = resolve_node_ip(node_name)
-                await self._emit_tool("[TOOL] get_node_ip", result["summary"], "info" if result["ok"] else "error")
-                return self._node_response("Node Lookup", self._render_node_ip(result), result)
-
-            if name == "ping_node":
-                node_name = args.get("node", "").strip()
-                await self._emit_tool("[TOOL] ping_node", f"Probing: {node_name}")
-                from backend.app.tools.node_tool import probe_node_by_name
-                loop = __import__("asyncio").get_event_loop()
-                result = await loop.run_in_executor(None, probe_node_by_name, node_name)
-                await self._emit_tool("[TOOL] ping_node", result["summary"], "info" if result["ok"] else "warning")
-                self._last_tool_ok = result["ok"]
-                self._verification.record_result(CapabilityExecutionResult(
-                    success=result["ok"], executed=True, source="probe",
-                    raw_output=result.get("summary", ""),
-                    timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    node=node_name, capability="ping", tool="ping_node",
-                ))
-                answer = self._render_node_probe(result)
-                if result["ok"]:
-                    offer = self._maybe_suggest("probe_telemetry", " Want telemetry as well?")
-                    if offer:
-                        answer += offer
-                        self._pending_suggestion = {"action": "telemetry", "node": result.get("node") or node_name}
-                return self._node_response("Node Probe", answer, result)
-
-            if name == "list_nodes":
-                await self._emit_tool("[TOOL] list_nodes", "Querying node registry")
-                from backend.app.tools.node_tool import list_nodes_status
-                result = list_nodes_status()
-                await self._emit_tool("[TOOL] list_nodes", result["summary"])
-                return self._node_response("Node List", self._render_node_list(result), result)
-
-            if name == "get_node_info":
-                node_name = args.get("node", "").strip()
-                await self._emit_tool("[TOOL] get_node_info", f"Looking up: {node_name}")
-                from backend.app.tools.node_tool import get_node_info
-                result = get_node_info(node_name)
-                await self._emit_tool("[TOOL] get_node_info", result["summary"], "info" if result["ok"] else "error")
-                return self._node_response("Node Info", self._render_node_info(result), result)
-
             if name == "verify_node":
                 node_name = args.get("node", "").strip()
                 await self._emit_tool("[TOOL] verify_node", f"Verifying: {node_name}")
@@ -1208,15 +1563,6 @@ class ConversationService:
                 await self._emit_tool("[TOOL] refresh_nodes", result["summary"], "info")
                 return self._node_response("Node Verification", self._render_refresh(result), result)
 
-            if name == "get_node_telemetry":
-                node_name = args.get("node", "").strip()
-                label = node_name if node_name and node_name != "all" else "all nodes"
-                await self._emit_tool("[TOOL] get_node_telemetry", f"Reading telemetry: {label}")
-                from backend.app.tools.node_tool import get_node_telemetry
-                result = get_node_telemetry(node_name)
-                await self._emit_tool("[TOOL] get_node_telemetry", result["summary"], "info" if result["ok"] else "error")
-                return self._node_response("Node Telemetry", self._render_node_telemetry(result), result)
-
             if name == "get_watch_alerts":
                 await self._emit_tool("[TOOL] get_watch_alerts", "Fetching active Watch Officer alerts")
                 from backend.app.tools.node_tool import get_watch_alerts
@@ -1225,22 +1571,6 @@ class ConversationService:
                 return self._node_response("Watch Officer", self._render_watch_alerts(result), result)
 
             # ── Personal ops ──────────────────────────────────────────────────
-            if name == "set_reminder":
-                raw = args.get("raw", "").strip()
-                await self._emit_tool("[TOOL] set_reminder", f"Parsing reminder: {raw[:60]}")
-                from backend.app.tools.personal_tool import set_reminder
-                result = set_reminder(raw)
-                await self._emit_tool("[TOOL] set_reminder", result["summary"], "info" if result["ok"] else "error")
-                return self._personal_response("Reminder Set" if result["ok"] else "Reminder Error",
-                                               self._render_reminder_set(result), result)
-
-            if name == "list_reminders":
-                await self._emit_tool("[TOOL] list_reminders", "Fetching active reminders")
-                from backend.app.tools.personal_tool import list_reminders
-                result = list_reminders()
-                await self._emit_tool("[TOOL] list_reminders", result["summary"])
-                return self._personal_response("Reminders", self._render_reminder_list(result), result)
-
             if name == "delete_reminder":
                 query = args.get("query", "").strip()
                 await self._emit_tool("[TOOL] delete_reminder", f"Deleting reminder: {query}")
@@ -1336,24 +1666,6 @@ class ConversationService:
                 await self._emit_tool("[TOOL] system_diagnostics", f"Checked {results.get('_summary', {}).get('total_checked', 0)} subsystems", "info")
                 return self._simple_response("System Diagnostics", text)
 
-            if name == "add_task":
-                title = args.get("title", "").strip()
-                project = args.get("project", "").strip()
-                await self._emit_tool("[TOOL] add_task", f"Adding task: {title}")
-                from backend.app.tools.personal_tool import add_task
-                result = add_task(title, project)
-                await self._emit_tool("[TOOL] add_task", result["summary"], "info" if result["ok"] else "error")
-                return self._personal_response("Task Added" if result["ok"] else "Task Error",
-                                               result["summary"], result)
-
-            if name == "list_tasks":
-                filter_val = args.get("filter", "pending")
-                await self._emit_tool("[TOOL] list_tasks", f"Fetching {filter_val} tasks")
-                from backend.app.tools.personal_tool import list_tasks
-                result = list_tasks(filter_val)
-                await self._emit_tool("[TOOL] list_tasks", result["summary"])
-                return self._personal_response("Tasks", self._render_task_list(result), result)
-
             if name == "complete_task":
                 query = args.get("query", "").strip()
                 await self._emit_tool("[TOOL] complete_task", f"Completing task: {query}")
@@ -1371,22 +1683,6 @@ class ConversationService:
                 await self._emit_tool("[TOOL] delete_task", result["summary"], "info" if result["ok"] else "warning")
                 answer = result["summary"] if result["ok"] else f"Task not found: {query}"
                 return self._personal_response("Task Deleted" if result["ok"] else "Not Found", answer, result)
-
-            if name == "get_calendar_today":
-                await self._emit_tool("[TOOL] get_calendar_today", "Fetching today's events")
-                from backend.app.tools.personal_tool import get_calendar_today
-                result = get_calendar_today()
-                await self._emit_tool("[TOOL] get_calendar_today", result["summary"])
-                return self._personal_response("Calendar — Today", self._render_calendar_events(result, "today"), result)
-
-            if name == "get_upcoming_events":
-                days = args.get("days", 7)
-                await self._emit_tool("[TOOL] get_upcoming_events", f"Fetching next {days} days")
-                from backend.app.tools.personal_tool import get_upcoming_events
-                result = get_upcoming_events(days)
-                await self._emit_tool("[TOOL] get_upcoming_events", result["summary"])
-                return self._personal_response(f"Calendar — Next {days} Days",
-                                               self._render_calendar_events(result, f"next {days} days"), result)
 
             if name == "create_calendar_event":
                 raw = args.get("raw", "").strip()
@@ -1640,75 +1936,6 @@ class ConversationService:
                 await self._emit_tool("[TOOL] send_bulk_command", result["summary"], level)
                 return self._node_response("Bulk Command", self._render_bulk_command_result(result), result)
 
-            if name == "list_services":
-                node_name = (args.get("node") or "").strip()
-                label = f"on {node_name}" if node_name else "all nodes"
-                await self._emit_tool("[TOOL] list_services", f"Listing services {label}")
-                from backend.app.services.capability_executor import CapabilityExecutor
-                executor = CapabilityExecutor()
-                result = await executor.list_node_services(node_name or None)
-                await self._emit_tool("[TOOL] list_services", result["summary"])
-                return self._node_response(
-                    f"Services — {node_name or 'All Nodes'}",
-                    self._render_services(result),
-                    result,
-                )
-
-            if name == "execute_capability":
-                capability = args.get("capability", "").strip()
-                node_name = (args.get("node") or "").strip()
-                cap_args = args.get("args") or {}
-                if not capability:
-                    return self._simple_response(
-                        "Capability",
-                        "Specify a capability to execute, e.g. 'play music on storage-node'.",
-                    )
-                # Check if this capability requires confirmation (risk = high/critical)
-                from backend.app.services.service_registry import ServiceRegistry
-                registry = ServiceRegistry()
-                matches = registry.find_capability(capability, node_name=node_name or None)
-                if matches:
-                    first = matches[0]
-                    if first.capability_confirmation or first.capability_risk in ("high", "critical"):
-                        self._pending_command = {
-                            "_capability": capability,
-                            "node": node_name,
-                            "args": cap_args,
-                        }
-                        await self._emit_tool(
-                            "[TOOL] execute_capability",
-                            f"Confirmation required: {capability} on {first.node_name}",
-                            "warning",
-                        )
-                        return self._simple_response(
-                            "Confirm Action",
-                            f"Execute '{capability}' on {first.node_name}? Reply 'yes' to confirm.",
-                        )
-                await self._emit_tool("[TOOL] execute_capability", f"{capability} → {node_name or 'auto'}")
-                from backend.app.services.capability_executor import CapabilityExecutor
-                executor = CapabilityExecutor()
-                result = await executor.execute(
-                    capability, args=cap_args, node_name=node_name or None,
-                    _intent=getattr(self, "_current_intent", ""),
-                )
-                level = "info" if result["ok"] else "error"
-                await self._emit_tool("[TOOL] execute_capability", result["summary"], level)
-                self._last_tool_ok = result["ok"]
-                self._verification.record_result(CapabilityExecutionResult(
-                    success=result["ok"], executed=True,
-                    source=result.get("data", {}).get("transport", "capability_executor"),
-                    raw_output=result.get("summary", ""),
-                    timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    node=node_name or result.get("node", ""),
-                    capability=capability, tool="execute_capability",
-                    error=result.get("error", "") if not result["ok"] else "",
-                ))
-                return self._node_response(
-                    "Capability" if result["ok"] else "Capability Failed",
-                    self._render_capability_result(result),
-                    result,
-                )
-
             # ── Fleet management tools (Phase 13B) ────────────────────────────
             if name == "fleet_status":
                 await self._emit_tool("[TOOL] fleet_status", "Calculating fleet health…")
@@ -1866,33 +2093,6 @@ class ConversationService:
                 return self._simple_response("Memory Search", self._render_memory_search(entries, query))
 
             # ── Workflow tools (Phase 17B) ─────────────────────────────────────
-            if name == "list_workflows":
-                await self._emit_tool("[TOOL] list_workflows", "fetching workflows…")
-                from backend.app.services.workflow_engine import get_workflow_engine
-                wfs = get_workflow_engine().get_all(limit=50)
-                return self._simple_response("Workflows", self._render_workflow_list(wfs))
-
-            if name == "show_pending_workflows":
-                await self._emit_tool("[TOOL] show_pending_workflows", "fetching pending…")
-                from backend.app.services.workflow_engine import get_workflow_engine
-                wfs = get_workflow_engine().get_pending()
-                return self._simple_response("Pending Workflows", self._render_workflow_list(wfs, title="Pending Workflows"))
-
-            if name == "show_workflow_history":
-                await self._emit_tool("[TOOL] show_workflow_history", "fetching history…")
-                from backend.app.services.workflow_engine import get_workflow_engine
-                wfs = get_workflow_engine().get_history(limit=50)
-                return self._simple_response("Workflow History", self._render_workflow_list(wfs, title="Workflow History"))
-
-            if name == "get_workflow":
-                code = args.get("code", "").strip()
-                await self._emit_tool("[TOOL] get_workflow", f"fetching {code}…")
-                from backend.app.services.workflow_engine import get_workflow_engine
-                wf = get_workflow_engine().get(code)
-                if not wf:
-                    return self._simple_response("Workflow", f"Workflow '{code}' not found.")
-                return self._simple_response("Workflow Detail", self._render_workflow_detail(wf))
-
             if name == "approve_workflow":
                 code = args.get("code", "").strip()
                 return await self._handle_workflow_command(f"approve {code}", request)
@@ -2303,30 +2503,6 @@ class ConversationService:
             # ── Desktop control (Phase 11) ─────────────────────────────────────
 
             # ── Phase 11F: URL / modifier / preference ─────────────────────────
-            if name == "open_url":
-                url = args.get("url", "").strip()
-                if not url:
-                    return self._simple_response("Open URL", "Which URL or domain should I open?")
-                await self._emit_tool("[TOOL] open_url", f"Opening: {url}")
-                from backend.app.tools.desktop_tool import open_url as _open_url
-                result = _open_url(url)
-                await self._emit_tool("[TOOL] open_url", result["summary"], "info" if result["ok"] else "warning")
-                return self._simple_response("Browser", result["summary"])
-
-            if name == "open_target":
-                target = args.get("target", "").strip()
-                modifier = args.get("modifier", "").strip()
-                if not target:
-                    return self._simple_response("Open", "What would you like to open?")
-                label = f"{target} ({modifier})" if modifier else target
-                await self._emit_tool("[TOOL] open_target", f"Resolving: {label}")
-                from backend.app.tools.desktop_tool import open_target as _open_target
-                result = _open_target(target, modifier)
-                level = "info" if result["ok"] else "warning"
-                await self._emit_tool("[TOOL] open_target", result["summary"], level)
-                title = "Opened" if result["ok"] else "Not Found"
-                return self._simple_response(title, result["summary"])
-
             if name == "set_launch_preference":
                 target = args.get("target", "").strip()
                 preferred = args.get("preferred", "").strip()
@@ -2356,49 +2532,6 @@ class ConversationService:
                 return self._simple_response("Launch Preferences", result["summary"])
             # ── End Phase 11F ──────────────────────────────────────────────────
 
-            if name == "open_location":
-                loc_name = args.get("name", "").strip()
-                if not loc_name:
-                    return self._simple_response("Open Location", "Which folder would you like to open?")
-                await self._emit_tool("[TOOL] open_location", f"Opening: {loc_name}")
-                from backend.app.tools.desktop_tool import open_location as _open_loc
-                result = _open_loc(loc_name)
-                level = "info" if result["ok"] else "warning"
-                await self._emit_tool("[TOOL] open_location", result["summary"], level)
-                return self._simple_response(
-                    "Location Opened" if result["ok"] else "Location Not Found",
-                    result["summary"],
-                )
-
-            if name == "find_files":
-                query = args.get("query", "").strip()
-                extension = args.get("extension", "").strip()
-                location = args.get("location", "").strip()
-                await self._emit_tool(
-                    "[TOOL] find_files",
-                    f"Searching: ext={extension or 'any'} query={query or 'any'} loc={location or 'all'}"
-                )
-                from backend.app.tools.desktop_tool import find_files as _find
-                result = _find(query=query, extension=extension, location=location)
-                level = "info" if result["ok"] else "warning"
-                await self._emit_tool("[TOOL] find_files", f"{result.get('count', 0)} results", level)
-                return self._simple_response(
-                    "File Search",
-                    result["summary"],
-                )
-
-            if name == "recent_files":
-                location = args.get("location", "").strip()
-                await self._emit_tool(
-                    "[TOOL] recent_files",
-                    f"Fetching recent files: loc={location or 'all'}",
-                )
-                from backend.app.tools.desktop_tool import recent_files as _recent
-                result = _recent(location=location)
-                level = "info" if result["ok"] else "warning"
-                await self._emit_tool("[TOOL] recent_files", f"{result.get('count', 0)} results", level)
-                return self._simple_response("Recent Files", result["summary"])
-
             if name == "open_kicad_project":
                 project_query = args.get("query", "").strip()
                 latest = bool(args.get("latest", False))
@@ -2415,51 +2548,12 @@ class ConversationService:
                     result["summary"],
                 )
 
-            if name == "open_app":
-                app_name = args.get("name", "").strip()
-                if not app_name:
-                    return self._simple_response("Open App", "Which application would you like to launch?")
-                await self._emit_tool("[TOOL] open_app", f"Launching: {app_name}")
-                from backend.app.tools.desktop_tool import open_app as _open_app
-                result = _open_app(app_name)
-                level = "info" if result["ok"] else "warning"
-                await self._emit_tool("[TOOL] open_app", result["summary"], level)
-                return self._simple_response(
-                    "App Launched" if result["ok"] else "App Not Found",
-                    result["summary"],
-                )
-
-            if name == "list_locations":
-                await self._emit_tool("[TOOL] list_locations", "Fetching trusted locations")
-                from backend.app.tools.desktop_tool import list_locations as _list_locs
-                result = _list_locs()
-                await self._emit_tool("[TOOL] list_locations", f"{result.get('count', 0)} locations", "info")
-                return self._simple_response("Trusted Locations", result["summary"])
-
-            if name == "list_apps":
-                await self._emit_tool("[TOOL] list_apps", "Fetching registered apps")
-                from backend.app.tools.desktop_tool import list_apps as _list_apps
-                result = _list_apps()
-                await self._emit_tool("[TOOL] list_apps", f"{result.get('count', 0)} apps", "info")
-                return self._simple_response("Applications", result["summary"])
-
             if name == "scan_apps":
                 await self._emit_tool("[TOOL] scan_apps", "Scanning installed applications")
                 from backend.app.tools.desktop_tool import scan_apps as _scan_apps
                 result = _scan_apps()
                 await self._emit_tool("[TOOL] scan_apps", result["summary"], "info")
                 return self._simple_response("Application Scan", result["summary"])
-
-            if name == "show_app":
-                app_name = args.get("name", "").strip()
-                if not app_name:
-                    return self._simple_response("Show App", "Which application should I look up?")
-                await self._emit_tool("[TOOL] show_app", f"Looking up: {app_name}")
-                from backend.app.tools.desktop_tool import show_app as _show_app
-                result = _show_app(app_name)
-                level = "info" if result["ok"] else "warning"
-                await self._emit_tool("[TOOL] show_app", result["summary"], level)
-                return self._simple_response("Application" if result["ok"] else "Application Not Found", result["summary"])
 
             if name == "add_location":
                 loc_name = args.get("name", "").strip()
@@ -2496,47 +2590,6 @@ class ConversationService:
                 return self._simple_response("App Added" if result["ok"] else "Failed", result["summary"])
 
             # ── Lifecycle (Phase 11D) ──────────────────────────────────────────
-            if name == "close_app":
-                app_name = args.get("name", "").strip()
-                if not app_name:
-                    return self._simple_response("Close App", "Which application should I close?")
-                await self._emit_tool("[TOOL] close_app", f"Closing: {app_name}")
-                from backend.app.tools.desktop_tool import close_app as _close_app
-                result = _close_app(app_name)
-                level = "info" if result["ok"] else "warning"
-                await self._emit_tool("[TOOL] close_app", result["summary"], level)
-                return self._simple_response(
-                    "App Closed" if result["ok"] else "Close Failed",
-                    result["summary"],
-                )
-
-            if name == "app_status":
-                app_name = args.get("name", "").strip()
-                if not app_name:
-                    return self._simple_response("App Status", "Which application should I check?")
-                await self._emit_tool("[TOOL] app_status", f"Checking: {app_name}")
-                from backend.app.tools.desktop_tool import app_status as _app_status
-                result = _app_status(app_name)
-                await self._emit_tool("[TOOL] app_status", result["summary"], "info")
-                return self._simple_response("App Status", result["summary"])
-
-            if name == "list_running_apps":
-                await self._emit_tool("[TOOL] list_running_apps", "Checking running applications")
-                from backend.app.tools.desktop_tool import list_running_apps as _list_running
-                result = _list_running()
-                await self._emit_tool("[TOOL] list_running_apps", f"{result.get('count', 0)} running", "info")
-                return self._simple_response("Running Applications", result["summary"])
-
-            if name == "show_app_runtime":
-                app_name = args.get("name", "").strip()
-                if not app_name:
-                    return self._simple_response("App Runtime", "Which application should I check?")
-                await self._emit_tool("[TOOL] show_app_runtime", f"Runtime state: {app_name}")
-                from backend.app.tools.desktop_tool import show_app_runtime as _show_runtime
-                result = _show_runtime(app_name)
-                await self._emit_tool("[TOOL] show_app_runtime", result["summary"], "info")
-                return self._simple_response("App Runtime", result["summary"])
-
             if name == "schedule_task":
                 task_name = args.get("name", "").strip()
                 prompt = args.get("prompt", "").strip()
@@ -2645,45 +2698,6 @@ class ConversationService:
                 answer = result["summary"] if result["ok"] else f"Update failed: {result['error']}"
                 return self._node_response("Node Updated" if result["ok"] else "Update Failed", answer, result)
 
-            if name == "ssh_node":
-                node_name = args.get("node", "").strip()
-                inline_username = args.get("username", "").strip()
-                if not node_name:
-                    self._last_tool_ok = False
-                    return self._simple_response(
-                        "SSH Failed",
-                        "Which node do you want to SSH into? Say 'connect [node name]'.",
-                    )
-                from backend.app.tools.node_tool import _find_node, _ip_source
-                node = _find_node(node_name)
-                if not node:
-                    self._last_tool_ok = False
-                    await self._emit_tool("[TOOL] ssh_node", f"Node not found: {node_name}", "error")
-                    return self._simple_response("SSH Failed", f"Node '{node_name}' not found in registry.")
-                ip, source = _ip_source(node)
-                host = ip or node.hostname or ""
-                if not host or host == "local":
-                    self._last_tool_ok = False
-                    await self._emit_tool("[TOOL] ssh_node", f"No address for {node.name}", "error")
-                    return self._simple_response(
-                        "SSH Failed",
-                        f"No IP or hostname configured for '{node.name}'. Add one with 'update {node_name} IP to ...'.",
-                    )
-                # Resolve username: inline arg > stored profile > prompt
-                username = inline_username or node.ssh_username or ""
-                if not username:
-                    self._last_tool_ok = False
-                    self._pending_ssh = {"node": node.name, "host": host, "source": source}
-                    await self._emit_tool("[TOOL] ssh_node", f"Awaiting username for {node.name} ({host})", "info")
-                    return self._simple_response(
-                        "SSH — Username Required",
-                        f"Username for {node.name} ({host})? Reply with your username, or 'cancel' to abort.\n"
-                        f"Tip: run 'set ssh username for {node.name} to <username>' to avoid this prompt.",
-                    )
-                result = await self._execute_ssh_node(node_name, username, source="direct")
-                answer = self._format_ssh_result(result)
-                return self._node_response("SSH Session" if result["ok"] else "SSH Failed", answer, result)
-
             if name == "update_ssh_profile":
                 node_name = args.get("node", "").strip()
                 username = args.get("username", "").strip() or None
@@ -2772,39 +2786,6 @@ class ConversationService:
                 return self._node_response("Deduplication Scan", answer, result)
 
             # ── System / terminal tools ──────────────────────────────────────
-            if name == "get_system_specs":
-                await self._emit_tool("[TOOL] get_system_specs", "Reading system hardware via psutil + wmic")
-                from backend.app.tools.system_tool import get_system_specs
-                loop = __import__("asyncio").get_event_loop()
-                result = await loop.run_in_executor(None, get_system_specs)
-                await self._emit_tool("[TOOL] get_system_specs", result["summary"], "info" if result["ok"] else "error")
-                self._last_tool_ok = result["ok"]
-                self._verification.record_result(CapabilityExecutionResult(
-                    success=result["ok"], executed=True, source="local",
-                    raw_output=result.get("summary", ""),
-                    timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    node="local", capability="system_specs", tool="get_system_specs",
-                ))
-                answer, speech = self._render_system_specs(result)
-                return self._system_response("System Specs", answer, speech, result)
-
-            if name == "get_network_info":
-                await self._emit_tool("[TOOL] get_network_info", "Reading network interfaces via psutil")
-                from backend.app.tools.system_tool import get_network_info
-                result = get_network_info()
-                await self._emit_tool("[TOOL] get_network_info", result["summary"], "info" if result["ok"] else "error")
-                answer, speech = self._render_network_info(result)
-                return self._system_response("Network Interfaces", answer, speech, result)
-
-            if name == "get_process_info":
-                await self._emit_tool("[TOOL] get_process_info", "Reading process list via psutil")
-                from backend.app.tools.system_tool import get_process_info
-                loop = __import__("asyncio").get_event_loop()
-                result = await loop.run_in_executor(None, get_process_info)
-                await self._emit_tool("[TOOL] get_process_info", result["summary"], "info" if result["ok"] else "error")
-                answer, speech = self._render_process_info(result)
-                return self._system_response("Process List", answer, speech, result)
-
             if name == "run_command":
                 cmd = args.get("cmd", "").strip()
                 if not cmd:
@@ -3331,10 +3312,17 @@ class ConversationService:
                 return self._simple_response("Project Templates", text)
 
         except Exception as exc:
+            # Phase 6: a selected tool that raises must NOT silently become None
+            # and fall through to a plausible chat answer. Propagate it so the
+            # orchestration boundary (_run_tool) records a structured failure.
             err = f"{type(exc).__name__}: {exc}"
             logger.warning("Tool '%s' failed with args %s: %s", name, args, exc)
             await self._emit_tool(f"[TOOL] {name}", err, "error")
+            raise
 
+        # No branch matched. This dispatcher does not implement the tool; returning
+        # None lets the caller defer (it is "not handled here", not a failed action).
+        self._last_tool_ok = None
         return None
 
     async def _generate_capability_response(
@@ -4464,30 +4452,133 @@ class ConversationService:
             f"Noted — I've updated my record for {display}.",
         )
 
+    def _last_user_statement(self, request: AssistantRequest) -> str | None:
+        """Most recent prior user message (for deictic referent resolution)."""
+        if self.memory_service is None:
+            return None
+        try:
+            history = self.memory_service.get_history(request.session_id, limit=6)
+        except Exception:
+            return None
+        for msg in reversed(history):
+            if msg.get("role") == "user" and msg.get("content", "").strip():
+                return msg["content"].strip()
+        return None
+
     def _handle_memory_command(self, request: AssistantRequest) -> AssistantResponse | None:
         if self.memory_service is None:
             return None
         raw = request.query.strip()
+        from backend.app.orchestration.memory_provenance import (
+            MemorySource,
+            extract_structured_fact,
+            get_provenance_memory,
+            resolve_deictic,
+        )
 
+        session_id = request.session_id
+        pmem = get_provenance_memory()
+
+        # ── Recall ────────────────────────────────────────────────────────
         recall_match = _RECALL_RE.search(raw)
         if recall_match:
             key = recall_match.group(1).lower()
-            value = self.memory_service.recall(key)
+            recall = pmem.recall(key, session_id=session_id)
+            if recall.status == "provider_failed":
+                # 9J: provider failure is NOT "no memory".
+                return self._simple_response(
+                    "Memory Unavailable",
+                    f"I couldn't reach my memory store to look up your {key} "
+                    f"({recall.error}). That's different from not having it stored.",
+                )
+            value = recall.value or self.memory_service.recall(key)
             answer = (
-                f"Your {key} is {value}."
+                f"Your {key.replace('_', ' ')} is {value}."
                 if value
                 else f"I don't have your {key} stored. Tell me with 'My {key} is ...'."
             )
             return self._simple_response("Memory Recall", answer)
 
-        remember_match = _REMEMBER_RE.search(raw)
-        if remember_match:
-            key = (remember_match.group("key") or "note").lower()
-            value = remember_match.group("value").strip().rstrip(".")
-            self.memory_service.remember(key, value)
-            return self._simple_response("Memory Saved", f"I've noted that your {key} is {value}.")
+        # ── Deictic remember ("remember that" / "save this") ───────────────
+        if _DEICTIC_REMEMBER_RE.match(raw):
+            referent = self._last_user_statement(request)
+            resolved_fact = extract_structured_fact(referent) if referent else None
+            if resolved_fact is not None:
+                resolved_fact.session_id = session_id
+                result = pmem.record_fact(resolved_fact)
+                if result.saved:
+                    self.memory_service.remember(resolved_fact.relation, resolved_fact.object)
+                    return self._simple_response(
+                        "Memory Saved",
+                        f"Noted — your {resolved_fact.relation.replace('_', ' ')} is "
+                        f"{resolved_fact.object}.",
+                    )
+                return self._simple_response(
+                    "Memory Not Saved", f"I couldn't save that ({result.error})."
+                )
+            # 9C: no resolvable referent — never store the literal "that".
+            return self._simple_response(
+                "What should I remember?",
+                "I'm not sure what that refers to — tell me the specific thing to "
+                "remember and I'll store it.",
+            )
 
-        return None
+        # ── Remember ──────────────────────────────────────────────────────
+        remember_match = _REMEMBER_RE.search(raw)
+        if remember_match is None:
+            return None
+
+        structured = extract_structured_fact(raw)
+        if structured is not None:
+            structured.session_id = session_id
+            result = pmem.record_fact(structured)
+            if not result.saved:
+                # 9I: never claim successful memory when persistence failed.
+                return self._simple_response(
+                    "Memory Not Saved",
+                    f"I couldn't save that ({result.error}). Please try again.",
+                )
+            self.memory_service.remember(structured.relation, structured.object)
+            return self._simple_response(
+                "Memory Saved",
+                f"Noted — your {structured.relation.replace('_', ' ')} is {structured.object}.",
+            )
+
+        # Non-structured: "remember that <X>" / "note that <X>" — X may be deictic.
+        key = (remember_match.group("key") or "note").lower()
+        value = remember_match.group("value").strip().rstrip(".")
+        resolved, error = resolve_deictic(
+            value, {"last_rememberable": self._last_user_statement(request)}
+        )
+        if resolved is None:
+            # 9C: never store the literal word "that".
+            return self._simple_response(
+                "What should I remember?",
+                "I'm not sure what 'that' refers to — tell me the specific thing to "
+                "remember and I'll store it.",
+            )
+        # If the resolved referent is itself a structured fact, store it as one.
+        resolved_fact = extract_structured_fact(resolved)
+        if resolved_fact is not None:
+            resolved_fact.session_id = session_id
+            result = pmem.record_fact(resolved_fact)
+            if result.saved:
+                self.memory_service.remember(resolved_fact.relation, resolved_fact.object)
+                return self._simple_response(
+                    "Memory Saved",
+                    f"Noted — your {resolved_fact.relation.replace('_', ' ')} is "
+                    f"{resolved_fact.object}.",
+                )
+            return self._simple_response(
+                "Memory Not Saved", f"I couldn't save that ({result.error})."
+            )
+        result = pmem.record_user_fact(key, resolved, session_id=session_id)
+        if not result.saved:
+            return self._simple_response(
+                "Memory Not Saved", f"I couldn't save that ({result.error})."
+            )
+        self.memory_service.remember(key, resolved)
+        return self._simple_response("Memory Saved", f"Noted — {resolved}.")
 
     def _tool_coda(self, target: str) -> str:
         """Occasional dry contextual follow-up appended to an action result.
@@ -7745,7 +7836,7 @@ class ConversationService:
             _CONV_BASE, _CONV_EXAMPLES, GOAL_PROMPTS,
             CURIOSITY_ON, CURIOSITY_OFF, VOICE_ADDENDUM,
         )
-        system = _CONV_BASE
+        system = capri_conv_base(_CONV_BASE)  # V3.7: Capri identity base when persona active
         if goal in GOAL_PROMPTS:
             system += "\n\n" + GOAL_PROMPTS[goal]
         # Threads for goals where open-context is useful (not social/engage/support)
@@ -7764,11 +7855,12 @@ class ConversationService:
             system += "\n\n" + CURIOSITY_OFF
         if voice:
             system += "\n\n" + VOICE_ADDENDUM
+        system += capri_overlay()  # V3 Capri persona overlay (empty unless persona=="capri")
 
         messages: list[dict] = [{"role": "system", "content": system}]
         # Few-shot examples anchor the model to SILVIA's conversational register.
         # Injected before history so real history takes recency precedence.
-        messages.extend(_CONV_EXAMPLES.get(goal, []))
+        messages.extend(capri_conv_examples(goal, _CONV_EXAMPLES.get(goal, [])))  # V3.7
         # Recent real turns — cap to keep context short for the small model.
         messages.extend(history[-6:] if len(history) > 6 else history)
         messages.append({"role": "user", "content": query})
@@ -7983,6 +8075,7 @@ class ConversationService:
         """
         started = time.perf_counter()
         _voice = bool(request.metadata.get("voice"))
+        set_capri_persona(request.metadata)  # V3 Capri persona hook (no-op unless persona=="capri")
 
         memory_response = self._handle_memory_command(request)
         if memory_response is not None:
@@ -7993,8 +8086,20 @@ class ConversationService:
 
         # ── Command Router v2: classify before execution ────────────────────
         _raw_q = strip_wake_prefix(request.query.strip())
+        record_trace("input.normalized", normalized_input=_raw_q)
         _route = classify(_raw_q)
+        record_trace(
+            "route.classified",
+            category=_route.category,
+            owner=_route.owner,
+            confidence=_route.confidence,
+            intents=_route.intents,
+        )
         log_route(_route)
+
+        # ── Phase 5: authoritative route (shared with the non-stream path) ───
+        _auth_route = self._build_auth_route(request)
+        # ─────────────────────────────────────────────────────────────────────
 
         if _route.owner == "RoutingLog":
             _is_last = bool(re.match(r"^(?:show\s+)?last\s+route", _raw_q, re.I))
@@ -8075,7 +8180,18 @@ class ConversationService:
         # ──────────────────────────────────────────────────────────────────────
 
         # ── Social Conversation Engine ─────────────────────────────────────────
-        _quick_reply, _social_goal = route_social(_raw_q)
+        # Phase 5: explicit operational intents are never stolen by social.
+        _quick_reply, _social_goal = (None, None)
+        if not _auth_route.is_operational:
+            # V3.7: when the Capri persona is active, skip the hardcoded quick replies so
+            # greetings/banter reach the LLM character path instead of a generic canned line.
+            _quick_reply, _social_goal = route_social(_raw_q, allow_quick=active_capri() is None)
+        else:
+            record_trace(
+                "social.skipped",
+                reason="authoritative_operational_intent",
+                intent=_auth_route.intent,
+            )
 
         logger.info(
             "[ROUTE] query=%r | social_quick=%s | social_goal=%s",
@@ -8130,11 +8246,22 @@ class ConversationService:
         # Operational path.
         command_response = await self._handle_local_command(request)
         if command_response is not None:
+            record_trace("handler.won", handler="local_command_dispatcher")
             self._persist_turn(request, command_response.answer)
             command_response.processing_time_ms = (time.perf_counter() - started) * 1000
             command_response.expects_reply, command_response.followup_reason = self._decide_followup(command_response.answer, _voice)
             yield json.dumps({"type": "full", "response": command_response.model_dump()})
             return
+
+        # ── Phase 5: authoritative operational gate (shared logic) ───────────
+        _auth_op = await self._authoritative_operational(_auth_route, request)
+        if _auth_op is not None:
+            self._persist_turn(request, _auth_op.answer)
+            _auth_op.processing_time_ms = (time.perf_counter() - started) * 1000
+            _auth_op.expects_reply, _auth_op.followup_reason = self._decide_followup(_auth_op.answer, _voice)
+            yield json.dumps({"type": "full", "response": _auth_op.model_dump()})
+            return
+        # ─────────────────────────────────────────────────────────────────────
 
         use_web = False
 
@@ -8143,14 +8270,20 @@ class ConversationService:
             if is_multistep(_raw_q):
                 exec_response = await self.execution_engine.run(_raw_q, request)
                 if exec_response is not None:
+                    record_trace("handler.won", handler="execution_engine")
                     self._persist_turn(request, exec_response.answer)
                     exec_response.processing_time_ms = (time.perf_counter() - started) * 1000
                     exec_response.expects_reply, exec_response.followup_reason = self._decide_followup(exec_response.answer, _voice)
                     yield json.dumps({"type": "full", "response": exec_response.model_dump()})
                     return
 
-        use_web = _route.category == "web_search" or request.metadata.get("use_web") is True
+        use_web = (
+            _route.category == "web_search"
+            or request.metadata.get("use_web") is True
+            or _auth_route.force_web
+        )
         tool_decision = await plan(_raw_q, allow_web=use_web)
+        record_trace("planner.decision", decision=tool_decision, allow_web=use_web)
 
         logger.info(
             "[ROUTE] category=%s use_web=%s | plan_action=%s | plan_tool=%s",
@@ -8162,15 +8295,23 @@ class ConversationService:
         if tool_decision.get("action") in ("call_tool", "call_tools"):
             tool_response = await self._execute_plan(tool_decision, request)
             if tool_response is not None:
+                record_trace("handler.won", handler="planner_tool")
                 self._persist_turn(request, tool_response.answer)
                 tool_response.processing_time_ms = (time.perf_counter() - started) * 1000
                 tool_response.expects_reply, tool_response.followup_reason = self._decide_followup(tool_response.answer, _voice)
                 yield json.dumps({"type": "full", "response": tool_response.model_dump()})
                 return
             logger.warning("[ROUTE] plan selected tool but _execute_plan returned None — falling through to LLM")
+            record_trace(
+                "fallback.transition",
+                source="planner_tool",
+                target="web" if use_web else "streaming_llm",
+                reason="tool_plan_returned_none",
+            )
 
         # Web path — grounded generation doesn't stream well, return full result
         if use_web and self.web_service is not None:
+            record_trace("handler.won", handler="web_grounded_generation")
             from backend.app.web.schemas.models import SearchRequest as _SR
             search_response = await self.web_service.search(
                 _SR(
@@ -8201,6 +8342,7 @@ class ConversationService:
             return
 
         # LLM streaming path
+        record_trace("handler.won", handler="streaming_llm")
         history: list[dict] = []
         if self.memory_service:
             history = self.memory_service.get_ollama_messages(request.session_id, limit=10)

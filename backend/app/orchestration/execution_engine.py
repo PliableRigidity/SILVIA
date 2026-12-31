@@ -11,6 +11,14 @@ import time
 from backend.app.models.assistant import AgentStatus, AssistantResponse, CommandLogEntry
 from backend.app.services.hermes_service import call_with_tools, finish_with_results, get_execution_model
 from backend.app.services.speech_sanitizer import sanitize_for_speech
+from backend.app.orchestration.tracing import record_trace
+from backend.app.orchestration.task_context import (
+    get_current_task,
+    reset_current_task,
+    set_current_task,
+)
+from backend.app.orchestration.task_interpreter import interpret_request
+from backend.app.orchestration.capability_registry import get_capability_registry
 
 logger = logging.getLogger(__name__)
 
@@ -22,19 +30,17 @@ _HERMES_TOOLS = [
     {"name": "get_time_in", "description": "Get time in a city/country", "parameters": {"type": "object", "properties": {"place": {"type": "string"}}, "required": ["place"]}},
     {"name": "get_weather", "description": "Get weather for a place", "parameters": {"type": "object", "properties": {"place": {"type": "string"}}, "required": ["place"]}},
     {"name": "get_stock_price", "description": "Get stock price", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
-    {"name": "list_nodes", "description": "List all registered nodes", "parameters": {"type": "object", "properties": {}, "required": []}},
-    {"name": "get_node_info", "description": "Get a node's status and info from the registry. Use this to check if a node is online before acting on it conditionally.", "parameters": {"type": "object", "properties": {"node": {"type": "string"}}, "required": ["node"]}},
-    {"name": "get_node_telemetry", "description": "Get status AND telemetry (CPU/RAM/disk/battery/mission) for a node. Use this for ANY query about whether a node is online or its health — it returns status in one call. Use node='all' for all nodes.", "parameters": {"type": "object", "properties": {"node": {"type": "string"}}, "required": ["node"]}},
     {"name": "get_watch_alerts", "description": "Get active Watch Officer alerts", "parameters": {"type": "object", "properties": {}, "required": []}},
-    {"name": "list_reminders", "description": "List active reminders", "parameters": {"type": "object", "properties": {}, "required": []}},
-    {"name": "list_tasks", "description": "List tasks", "parameters": {"type": "object", "properties": {"filter": {"type": "string", "enum": ["pending", "done", "all"]}}, "required": []}},
-    {"name": "get_calendar_today", "description": "Get today's calendar events", "parameters": {"type": "object", "properties": {}, "required": []}},
-    {"name": "get_upcoming_events", "description": "Get upcoming events", "parameters": {"type": "object", "properties": {"days": {"type": "integer"}}, "required": []}},
-    {"name": "get_system_specs", "description": "Get local system hardware specs", "parameters": {"type": "object", "properties": {}, "required": []}},
-    {"name": "get_network_info", "description": "Get local network interfaces", "parameters": {"type": "object", "properties": {}, "required": []}},
     {"name": "run_command", "description": "Run a shell command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}},
     {"name": "semantic_search", "description": "Search past conversations semantically", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
 ]
+
+
+def _hermes_tools() -> list[dict]:
+    """Combine unmigrated legacy tools with registry-generated definitions."""
+    registered = get_capability_registry().hermes_tools()
+    registered_names = {tool["name"] for tool in registered}
+    return [tool for tool in _HERMES_TOOLS if tool["name"] not in registered_names] + registered
 
 
 def is_multistep(query: str) -> bool:
@@ -56,12 +62,31 @@ class ExecutionEngine:
         self._cs = conversation_service
 
     async def run(self, task: str, request) -> AssistantResponse | None:
+        typed_task = get_current_task()
+        token = None
+        if typed_task is None:
+            typed_task = interpret_request(request)
+            token = set_current_task(typed_task)
+        record_trace("task.execution_entered", task_id=typed_task.id)
+        try:
+            return await self._run_impl(task, request)
+        finally:
+            if token is not None:
+                reset_current_task(token)
+
+    async def _run_impl(self, task: str, request) -> AssistantResponse | None:
         """
         Run an agentic execution loop for a multi-step task.
         Returns AssistantResponse or None if execution model unavailable.
         """
         model = await get_execution_model()
         if model is None:
+            record_trace(
+                "fallback.transition",
+                source="execution_engine",
+                target="legacy_operational_path",
+                reason="execution_model_unavailable",
+            )
             return None
 
         started = time.perf_counter()
@@ -75,7 +100,7 @@ class ExecutionEngine:
         while iterations < _MAX_ITERATIONS:
             iterations += 1
 
-            step = await call_with_tools(task, _HERMES_TOOLS, history=history, model=model)
+            step = await call_with_tools(task, _hermes_tools(), history=history, model=model)
 
             if step.get("error"):
                 logger.warning("Hermes step error: %s", step["error"])
@@ -98,7 +123,27 @@ class ExecutionEngine:
                 await self._emit(f"[HERMES] {tool_name}", str(tool_args)[:80])
 
                 tool_resp = await self._execute_tool(tool_name, tool_args)
-                result_str = tool_resp.answer if tool_resp else f"[{tool_name}: no result]"
+                failed = tool_resp is not None and bool(
+                    getattr(tool_resp, "payload", {}).get("execution_failed")
+                )
+                record_trace(
+                    "hermes.tool_result",
+                    status=(
+                        "failed" if failed
+                        else "response" if tool_resp is not None
+                        else "none"
+                    ),
+                    name=tool_name,
+                    args=tool_args,
+                )
+                # Phase 6: feed failures back as explicit failures so the model
+                # cannot treat a failed step as a silent success.
+                if tool_resp is None:
+                    result_str = f"[{tool_name}: no result]"
+                elif failed:
+                    result_str = f"[{tool_name} FAILED] {tool_resp.answer}"
+                else:
+                    result_str = tool_resp.answer
                 step_results.append({"tool": tool_name, "result": result_str[:500]})
                 tool_results.append({"tool": tool_name, "result": result_str[:500]})
 
@@ -117,6 +162,12 @@ class ExecutionEngine:
         if not final_content and tool_results:
             final_content = await finish_with_results(task, tool_results, model=model)
         elif not final_content:
+            record_trace(
+                "fallback.transition",
+                source="execution_engine",
+                target="legacy_operational_path",
+                reason="no_final_content_or_tool_results",
+            )
             return None  # Let normal flow handle it
 
         elapsed = (time.perf_counter() - started) * 1000
@@ -147,11 +198,26 @@ class ExecutionEngine:
 
     async def _execute_tool(self, name: str, args: dict):
         if self._cs is None:
+            record_trace("hermes.tool_result", status="none", name=name, args=args, reason="no_conversation_service")
             return None
         try:
-            return await self._cs._run_tool(name, args)
+            response = await self._cs._run_tool(name, args)
+            record_trace(
+                "hermes.tool_result",
+                status="response" if response is not None else "none",
+                name=name,
+                args=args,
+            )
+            return response
         except Exception as exc:
             logger.warning("Hermes tool execution failed %s(%s): %s", name, args, exc)
+            record_trace(
+                "hermes.tool_result",
+                status="exception_swallowed",
+                name=name,
+                args=args,
+                error=f"{type(exc).__name__}: {exc}",
+            )
             return None
 
     async def _emit(self, title: str, detail: str, level: str = "info") -> None:

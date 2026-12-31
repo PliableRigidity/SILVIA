@@ -49,7 +49,7 @@ def test_order_log_and_delivery(assistant):
     delivered = assistant.handle("mark order delivered")
     assert delivered["pending_action"]
     result = assistant.handle("confirm", delivered["pending_action"])
-    assert "delivered" in result["reply"]
+    assert "delivered" in result["reply"].lower()
     recent = assistant.handle("show recent deliveries")
     assert "delivered" in recent["reply"]
 

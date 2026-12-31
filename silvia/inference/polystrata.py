@@ -107,7 +107,9 @@ class PolyStrataClient(InferenceClient):
         client = self._get_client()
         try:
             async with client.stream("POST", "/chat/completions", json=payload) as resp:
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", "replace")
+                    raise RuntimeError(f"PolyStrata returned {resp.status_code}: {body[:300]}")
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -126,16 +128,28 @@ class PolyStrataClient(InferenceClient):
             raise RuntimeError(f"Cannot reach PolyStrata at {self._base}: {e}") from e
 
     async def health_check(self) -> bool:
+        """Online once a model is loaded.
+
+        The base URL ends in /v1, where PolyStrata serves /models but not
+        /health (that lives at the server root) — so ask /v1/models first and
+        fall back to the root /health.
+        """
         client = self._get_client()
         try:
-            resp = await client.get("/health", timeout=5.0)
-            return resp.status_code == 200
+            resp = await client.get("/models", timeout=5.0)
+            if resp.status_code == 200:
+                entries = resp.json().get("data", [])
+                statuses = [(m.get("status") or {}).get("value") for m in entries]
+                # Older builds report no status; treat a listed model as ready.
+                return bool(entries) and any(st in (None, "loaded") for st in statuses)
         except Exception:
-            try:
-                resp2 = await client.get("/models", timeout=5.0)
-                return resp2.status_code == 200
-            except Exception:
-                return False
+            pass
+        root = self._base[: -len("/v1")] if self._base.endswith("/v1") else self._base
+        try:
+            resp = await client.get(f"{root}/health", timeout=5.0)
+            return resp.status_code == 200 and resp.json().get("loaded", True) is not False
+        except Exception:
+            return False
 
     async def list_models(self) -> list[ModelInfo]:
         client = self._get_client()

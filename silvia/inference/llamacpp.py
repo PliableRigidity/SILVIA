@@ -14,12 +14,61 @@ from .base import (
 
 
 class LlamaCppClient(InferenceClient):
-    """Client for llama.exe serve (OpenAI-compatible endpoints)."""
+    """Client for llama.exe serve (OpenAI-compatible endpoints).
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8081/v1", timeout: int = 120):
+    The llama.exe Windows build runs ``serve`` / ``service`` in *router mode*:
+    one server lists every cached model and loads them on demand, so each
+    request must name its model ("model name is missing from the request" →
+    HTTP 400 otherwise). ``model`` is that name, e.g.
+    ``LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M``.
+    """
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8081/v1",
+        timeout: int = 120,
+        model: str = "",
+    ):
         self._base = base_url.rstrip("/")
         self._timeout = timeout
+        self._model = model
         self._client: httpx.AsyncClient | None = None
+
+    def _payload(self, messages: list[ChatMessage], temperature: float,
+                 max_tokens: int, stream: bool,
+                 tools: list[dict[str, Any]] | None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "messages": [m.to_openai() for m in messages],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": stream,
+        }
+        if self._model:
+            payload["model"] = self._model
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        return payload
+
+    async def server_context_length(self) -> int | None:
+        """Tokens one request may use on the running server (llama.cpp /props).
+
+        In router mode the context is per model and per slot: the same model
+        can run with 16384 or 4096 depending on how the service was started,
+        so the configured CTX_WORKER is only an upper bound. None if unknown
+        (older server, model not loaded yet).
+        """
+        root = self._base[:-3] if self._base.endswith("/v1") else self._base
+        params = {"model": self._model} if self._model else None
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as c:
+                r = await c.get(f"{root}/props", params=params)
+            if r.status_code != 200:
+                return None
+            n = (r.json().get("default_generation_settings") or {}).get("n_ctx")
+            return int(n) if n else None
+        except Exception:
+            return None
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -38,15 +87,7 @@ class LlamaCppClient(InferenceClient):
         max_tokens: int = 4096,
         stream: bool = False,
     ) -> CompletionResult:
-        payload: dict[str, Any] = {
-            "messages": [m.to_openai() for m in messages],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": False,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+        payload = self._payload(messages, temperature, max_tokens, False, tools)
 
         t0 = time.monotonic()
         client = self._get_client()
@@ -94,20 +135,14 @@ class LlamaCppClient(InferenceClient):
         temperature: float = 0.6,
         max_tokens: int = 4096,
     ) -> AsyncIterator[str]:
-        payload: dict[str, Any] = {
-            "messages": [m.to_openai() for m in messages],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": True,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+        payload = self._payload(messages, temperature, max_tokens, True, tools)
 
         client = self._get_client()
         try:
             async with client.stream("POST", "/chat/completions", json=payload) as resp:
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", "replace")
+                    raise RuntimeError(f"llama.cpp returned {resp.status_code}: {body[:300]}")
                 ttft_set = False
                 t0 = time.monotonic()
                 async for line in resp.aiter_lines():
@@ -133,7 +168,20 @@ class LlamaCppClient(InferenceClient):
         client = self._get_client()
         try:
             resp = await client.get("/models", timeout=5.0)
-            return resp.status_code == 200
+            if resp.status_code != 200:
+                return False
+            if not self._model:
+                return True
+            entries = resp.json().get("data", [])
+            # Router mode lists every cached model (with a "status" field); the
+            # server is only useful to us if our model is among them. A plain
+            # single-model llama-server lists just its own alias — accept it.
+            if not any("status" in m for m in entries):
+                return True
+            return any(
+                self._model == m.get("id") or self._model in (m.get("aliases") or [])
+                for m in entries
+            )
         except Exception:
             return False
 

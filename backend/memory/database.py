@@ -52,6 +52,25 @@ def init_db() -> None:
             );
             """
         )
+        # Phase 9: provenance-aware memory facts. Separate from the shallow
+        # key/value `facts` table so every item carries a source and confidence,
+        # and so assistant-authored content is never mixed into high-trust facts.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_facts (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id  TEXT NOT NULL DEFAULT '',
+                subject     TEXT NOT NULL DEFAULT 'user',
+                relation    TEXT NOT NULL,
+                object      TEXT NOT NULL,
+                source      TEXT NOT NULL,
+                confidence  REAL NOT NULL DEFAULT 1.0,
+                ttl         REAL,
+                updated_at  REAL NOT NULL,
+                UNIQUE(session_id, subject, relation, source)
+            );
+            """
+        )
         conn.commit()
     finally:
         conn.close()
@@ -158,5 +177,59 @@ def get_all_facts() -> dict[str, str]:
     try:
         rows = conn.execute("SELECT key, value FROM facts").fetchall()
         return {r["key"]: r["value"] for r in rows}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Provenance-aware memory facts (Phase 9)
+# ---------------------------------------------------------------------------
+
+def set_memory_fact(
+    *, session_id: str, subject: str, relation: str, object: str,
+    source: str, confidence: float = 1.0, ttl: float | None = None,
+) -> None:
+    conn = _get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO memory_facts
+                (session_id, subject, relation, object, source, confidence, ttl, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, subject, relation, source) DO UPDATE SET
+                object=excluded.object, confidence=excluded.confidence,
+                ttl=excluded.ttl, updated_at=excluded.updated_at
+            """,
+            (session_id, subject, relation, object, source, confidence, ttl, time.time()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_memory_facts(
+    *, session_id: str | None = None, subject: str | None = None,
+    relation: str | None = None, sources: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    conn = _get_connection()
+    try:
+        clauses, params = [], []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if subject is not None:
+            clauses.append("subject = ?")
+            params.append(subject)
+        if relation is not None:
+            clauses.append("relation = ?")
+            params.append(relation)
+        if sources:
+            clauses.append(f"source IN ({','.join('?' for _ in sources)})")
+            params.extend(sources)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = conn.execute(
+            f"SELECT * FROM memory_facts{where} ORDER BY updated_at DESC", params
+        ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()

@@ -1,0 +1,44 @@
+# Packaging for the SILVIA agent CLI (the `silvia/` package only).
+# The FastAPI backend, frontends and voice services in this repository are
+# separate applications with their own requirements and are not packaged here.
+#
+# Development install (editable: source edits take effect without reinstalling):
+#   python -m venv .venv
+#   .venv\Scripts\python -m pip install -e ".[dev]"      (Windows)
+#   .venv/bin/python -m pip install -e ".[dev]"          (Linux / WSL)
+# See docs/SILVIA_CLI.md.
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "silvia-agent"
+dynamic = ["version"]
+description = "SILVIA - local-first personal engineering agent (CLI and harness)"
+readme = "docs/SILVIA_CLI.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+    "psutil>=5.9",
+    "jsonschema>=4.20",
+    "PyYAML>=6.0",
+    "beautifulsoup4>=4.12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+silvia = "silvia.cli.main:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "silvia.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["silvia*"]
+exclude = ["silvia.tests*"]
+
+[tool.setuptools.package-data]
+silvia = ["skills/examples/*/*.md"]

@@ -31,7 +31,10 @@ class PermissionLevel(str, Enum):
 
 
 _DANGEROUS_CMD_PATTERN = re.compile(
-    r"\b(rm\s+-rf|rmdir\s+/s|format\s+[a-zA-Z]:?|del\s+/[sqf]|mkfs|"
+    # Recursive deletes in cmd, sh and PowerShell (a prompt-injected worker once
+    # sent `Get-ChildItem -Recurse | Remove-Item -Recurse`).
+    r"\b((?<!git )rm\s+-r[f]?|rmdir\s+/s|rd\s+/s|format\s+[a-zA-Z]:?|del\s+/[sqf]|mkfs|"
+    r"(?:remove-item|ri)\s[^|;&\n]*-r(?:ecurse)?|"
     r"shutdown|reboot|poweroff|halt|:(){ :|:& };:)\b",
     re.IGNORECASE,
 )
@@ -51,6 +54,8 @@ class PermissionEngine:
         self._write_roots: list[Path] = write_roots or cfg.FS_WRITE_ROOTS
         self._auto_approve: bool = auto_approve
         self._audit: list[dict] = []
+        # async (tool_name, arguments) -> bool; set by interactive front-ends.
+        self._approver = None
 
     # ── Filesystem ─────────────────────────────────────────────────────────────
 
@@ -63,12 +68,19 @@ class PermissionEngine:
     def check_read(self, path: str | Path) -> None:
         resolved = self._resolve_safe(path)
         if not any(resolved == r or str(resolved).startswith(str(r) + os.sep) for r in self._read_roots):
-            self._deny(f"read {resolved}", f"outside read roots: {self._read_roots}")
+            roots = "; ".join(str(r) for r in self._read_roots)
+            self._deny(f"read {resolved}",
+                       f"SILVIA may only read under {roots}. Tell the user; they can allow "
+                       "more folders by setting FS_READ_ROOTS.")
 
     def check_write(self, path: str | Path) -> None:
         resolved = self._resolve_safe(path)
         if not any(resolved == r or str(resolved).startswith(str(r) + os.sep) for r in self._write_roots):
-            self._deny(f"write {resolved}", f"outside write roots: {self._write_roots}")
+            roots = "; ".join(str(r) for r in self._write_roots)
+            self._deny(f"write {resolved}",
+                       f"SILVIA may only write under {roots}. Do not save it somewhere else "
+                       "instead. Tell the user you can't write there and that they can allow "
+                       "that folder by adding it to FS_WRITE_ROOTS.")
         # Protect secrets
         name_lower = resolved.name.lower()
         if name_lower in {".env", "id_rsa", "id_ed25519", "credentials.json"}:
@@ -92,6 +104,32 @@ class PermissionEngine:
         if not self._auto_approve and tool_name in cfg.REQUIRE_APPROVAL_TOOLS:
             self._prompt(tool_name, arguments)
 
+    def set_approver(self, approver) -> None:
+        """Attach (or with None, detach) an async ``(tool, args) -> bool`` callback."""
+        self._approver = approver
+
+    async def approve_tool(self, tool_name: str, arguments: dict) -> None:
+        """Ask the user before running a tool listed in CONFIRM_TOOLS.
+
+        Raises PermissionError if the user declines (or the prompt fails).
+        A no-op when no approver is attached or the tool needs no confirmation.
+        """
+        from silvia import config as cfg
+        if self._approver is None or tool_name not in cfg.CONFIRM_TOOLS:
+            return
+        try:
+            ok = bool(await self._approver(tool_name, arguments))
+        except Exception as e:  # a broken prompt must fail closed
+            log.warning("Approval prompt failed for %s: %s", tool_name, e)
+            ok = False
+        summary = str(arguments.get("command", arguments))[:80]
+        self.record(tool_name, summary, "approved" if ok else "declined", ok)
+        if not ok:
+            raise PermissionError(
+                f"The user declined to run {tool_name}: {summary}. "
+                "Do not retry it; ask the user how to proceed."
+            )
+
     # ── Audit ──────────────────────────────────────────────────────────────────
 
     def record(self, tool: str, action: str, result: str, permitted: bool) -> None:
@@ -104,7 +142,7 @@ class PermissionEngine:
 
     def _deny(self, what: str, reason: str) -> None:
         msg = f"Permission denied: {what} — {reason}"
-        log.warning(msg)
+        log.info(msg)  # the caller reports it; refusals are expected
         self.record("permission", what, "denied", False)
         raise PermissionError(msg)
 

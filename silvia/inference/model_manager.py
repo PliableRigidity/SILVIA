@@ -29,6 +29,7 @@ class ModelManager:
         self._registry = registry or ModelRegistry()
         self._clients: dict[ModelRole, InferenceClient] = {}
         self._available: dict[ModelRole, bool] = {}
+        self._server_ctx: dict[ModelRole, int] = {}
         self._checked: bool = False
 
     def _make_client(self, role: ModelRole) -> InferenceClient:
@@ -36,7 +37,7 @@ class ModelManager:
         if spec.backend == InferenceBackend.POLYSTRATA:
             return PolyStrataClient(base_url=spec.base_url)
         elif spec.backend in (InferenceBackend.LLAMACPP,):
-            return LlamaCppClient(base_url=spec.base_url)
+            return LlamaCppClient(base_url=spec.base_url, model=spec.id)
         else:
             raise ValueError(f"Unknown backend {spec.backend}")
 
@@ -50,6 +51,10 @@ class ModelManager:
             c = self.client(role)
             ok = await asyncio.wait_for(c.health_check(), timeout=5.0)
             self._available[role] = ok
+            if ok and hasattr(c, "server_context_length"):
+                n = await c.server_context_length()
+                if n:
+                    self._server_ctx[role] = n
             return ok
         except Exception:
             self._available[role] = False
@@ -66,6 +71,12 @@ class ModelManager:
             # else already set in check_availability
         self._checked = True
         return dict(self._available)
+
+    def context_length(self, role: ModelRole) -> int:
+        """Usable context: the configured size, capped by what the server reports."""
+        configured = self._registry.get(role).context_length
+        server = self._server_ctx.get(role)
+        return min(configured, server) if server else configured
 
     def is_available(self, role: ModelRole) -> bool:
         return self._available.get(role, False)

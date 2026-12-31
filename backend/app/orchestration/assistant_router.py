@@ -15,6 +15,9 @@ from backend.app.services.web_service import WebIntelligenceService
 from backend.app.services.world_events_service import WorldEventsService
 from backend.memory.memory_service import MemoryService
 from backend.config import BRAIN63_VAULT_PATH
+from backend.app.orchestration.tracing import record_trace, trace_store
+from backend.app.orchestration.task_context import reset_current_task, set_current_task
+from backend.app.orchestration.task_interpreter import interpret_request
 
 
 class AssistantPlatformRouter:
@@ -46,16 +49,32 @@ class AssistantPlatformRouter:
         self.world_events_service = WorldEventsService()
         self.mission_service = MissionService()
 
-    async def handle(self, request: AssistantRequest) -> AssistantResponse:
-        mode = self._resolve_mode(request)
-        if mode == "decision":
-            response = await self.decision_service.handle(request)
-            # Persist decision exchanges too
-            self.memory_service.save_turn(
-                request.session_id, request.query, response.answer, "decision"
+    async def orchestrate(self, request: AssistantRequest) -> AssistantResponse:
+        """Authoritative orchestration entry point for every chat transport."""
+        task = interpret_request(request, trace_id=trace_store.current_id())
+        task_token = set_current_task(task)
+        record_trace("task.interpreted", task=task.model_dump(mode="json"))
+        try:
+            mode = self._resolve_mode(request)
+            record_trace(
+                "mode.selected",
+                mode=mode,
+                reason=self.mode_selection.reason,
             )
-            return response
-        return await self.conversation_service.handle(request)
+            if mode == "decision":
+                response = await self.decision_service.handle(request)
+                # Persist decision exchanges too
+                self.memory_service.save_turn(
+                    request.session_id, request.query, response.answer, "decision"
+                )
+                return response
+            return await self.conversation_service.handle(request)
+        finally:
+            reset_current_task(task_token)
+
+    async def handle(self, request: AssistantRequest) -> AssistantResponse:
+        """Backward-compatible alias for non-HTTP callers."""
+        return await self.orchestrate(request)
 
     def _resolve_mode(self, request: AssistantRequest) -> str:
         if request.mode in {"conversation", "decision"}:

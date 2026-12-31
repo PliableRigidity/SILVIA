@@ -167,7 +167,15 @@ class CapabilityExecutor:
                     resp = await client.post(url2, json={"command": command, "payload": args})
                 resp.raise_for_status()
             data = resp.json()
-            ok = data.get("ok", True)
+            if not isinstance(data.get("ok"), bool):
+                return _make_result(
+                    False, "execute_capability", match.node_name,
+                    f"{match.node_name} / {match.service_name} — {capability}: unconfirmed",
+                    {**data, "capability": capability, "service": match.service_name,
+                     "node": match.node_name},
+                    "Remote service response did not include an explicit boolean 'ok' field.",
+                )
+            ok = data["ok"]
             return _make_result(
                 ok, "execute_capability", match.node_name,
                 f"{match.node_name} / {match.service_name} — {capability}: {'ok' if ok else 'failed'}",

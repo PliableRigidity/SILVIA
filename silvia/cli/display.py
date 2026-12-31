@@ -25,7 +25,10 @@ GRAY    = "\033[90m"
 
 
 def _ansi(code: str, text: str) -> str:
-    if not sys.stdout.isatty():
+    # Plain text when piped, or when NO_COLOR / TERM=dumb asks for it (some SSH
+    # clients and log capture); colours otherwise.
+    import os
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
         return text
     return f"{code}{text}{RESET}"
 
@@ -48,12 +51,12 @@ def route_info(route: str, model: str) -> None:
 
 
 def tool_call(name: str, args_preview: str = "") -> None:
-    print(_ansi(GRAY, f"  → {name}({args_preview})"), flush=True)
+    print(_ansi(GRAY, f"  -> {name}({args_preview})"), flush=True)
 
 
 def tool_result(name: str, result_preview: str, success: bool = True) -> None:
     color = GREEN if success else RED
-    print(_ansi(color, f"  ← {name}: {result_preview[:80]}"), flush=True)
+    print(_ansi(color, f"  <- {name}: {result_preview[:80]}"), flush=True)
 
 
 def error(text: str) -> None:

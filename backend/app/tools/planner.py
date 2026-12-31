@@ -47,28 +47,6 @@ TOOLS:
   Use for factual questions, news, people, definitions, events, how-things-work, prices, specs.
   Default to search_web when no other tool applies and an answer is needed.
 
-- get_node_ip: args {"node": string}
-  Use when user asks for the IP or address of a node/device/machine.
-  Examples: "what's the IP of storage-node", "storage-node IP address", "address of server1"
-
-- ping_node: args {"node": string}
-  Use when user asks to ping a node or check if it's reachable/online.
-  Examples: "ping storage-node", "is storage-node online", "check server1 connectivity"
-
-- list_nodes: args {}
-  Use when user asks what nodes are registered, online, or on the network.
-  Examples: "what nodes are online", "list my devices", "what machines do I have"
-
-- get_node_telemetry: args {"node": string}
-  Use for ANY query about node telemetry, metrics, CPU, RAM, disk, temperature, health, or status display.
-  Set node to the node name for a specific node. Set node="all" (or leave empty) for all nodes.
-  Examples: "show workstation telemetry", "workstation cpu", "workstation ram", "pi5 telemetry",
-            "show all node telemetry", "show hottest node", "node health", "infrastructure status",
-            "show storage-node metrics", "workstation status", "show workstation health",
-            "show drone-01 battery", "drone-01 mission state", "show robot telemetry"
-  IMPORTANT: Always call this tool immediately — never say "I need to check the registry."
-  If the data exists, display it. If it does not, explain exactly why (e.g. no agent configured).
-
 - verify_node: args {"node": string}
   Run the full verification chain on a named node: silvia-agent → tailscale → DNS → ping.
   Updates last_verified and verification_source in the registry.
@@ -77,10 +55,6 @@ TOOLS:
 - refresh_nodes: args {}
   Verify all registered nodes using the full chain.
   Examples: "verify all nodes", "refresh nodes", "check all nodes", "run verification"
-
-- get_node_info: args {"node": string}
-  Use when user asks for network details: IP address, connectivity, probe results of a node.
-  Examples: "status of storage-node", "storage-node info", "what's the status of server1"
 
 - update_node_ip: args {"node": string, "ip": string}
   Use when user asks to update/set a node's IP address.
@@ -103,29 +77,11 @@ TOOLS:
   Examples: "add laptop", "register server1 at 192.168.1.10", "add storage-node at 100.64.1.5"
   If no hostname given, use hostname="" and SILVIA will ask for it.
 
-- ssh_node: args {"node": string, "username": string}
-  Use when user wants to SSH into a node or open a remote terminal.
-  Examples: "ssh into storage-node", "connect to server1", "ssh storage-node as admin"
-  If no username given, use username="" — SILVIA will use the stored SSH profile or ask.
-
 - update_ssh_profile: args {"node": string, "username": string, "key_path": string}
   Use when user wants to set or change the SSH username or key for a node.
   Examples: "set ssh username for remote-server to user", "configure storage-node ssh as pi",
             "update edge_node ssh to use key ~/.ssh/id_ed25519", "set remote-server ssh key to default"
   Use key_path="" if no key change requested. Use username="" if no username change requested.
-
-- get_system_specs: args {}
-  Use when user asks about their system, machine, hardware, CPU, RAM, GPU, disk, or OS.
-  Examples: "what are my system specs", "system configuration", "cpu info", "how much RAM", "what GPU do I have", "system information"
-
-- get_network_info: args {}
-  Use when user asks about their local network interfaces, local IP addresses, or adapters.
-  Examples: "what are my network interfaces", "show my IP address", "network adapters", "local IP", "ipconfig"
-  NOTE: For IPs of registered NODES use get_node_ip instead. This tool is for the local machine's own interfaces.
-
-- get_process_info: args {}
-  Use when user asks what processes or applications are running on the local machine.
-  Examples: "show running processes", "what's running", "list processes", "top processes", "what apps are running"
 
 - run_command: args {"cmd": string}
   Use when user wants to run a specific shell or terminal command.
@@ -142,39 +98,17 @@ TOOLS:
   Return all active Watch Officer alerts. Use for any query about alerts, watch officer status, or what's being monitored.
   Examples: "show alerts", "active alerts", "watch officer status", "any alerts", "what alerts are active", "show watch alerts"
 
-- set_reminder: args {"raw": string}
-  Set a reminder. raw is the full reminder text after "remind me".
-  Examples: raw="in 10 minutes to check pi5", raw="tomorrow at 9am to review logs", raw="every Friday to backup Brain63"
-
-- list_reminders: args {}
-  List all active reminders. Examples: "show reminders", "list my reminders", "what reminders do I have"
-
 - delete_reminder: args {"query": string}
   Delete a reminder by partial message. Examples: "delete reminder check pi5", "remove reminder backup"
 
 - complete_reminder: args {"query": string}
   Mark a reminder as done. Examples: "complete reminder check pi5", "dismiss reminder backup"
 
-- add_task: args {"title": string, "project": string}
-  Add a task. project is optional (use "" if not specified).
-  Examples: "add task finish DroneHive PCB", "add task review code for project DroneHive"
-
-- list_tasks: args {"filter": string}
-  List tasks. filter is "pending" (default), "done", or "all".
-  Examples: "show my tasks", "list pending tasks", "show completed tasks"
-
 - complete_task: args {"query": string}
   Complete a task by partial title. Examples: "complete task DroneHive PCB", "mark done finish PCB"
 
 - delete_task: args {"query": string}
   Delete a task by partial title. Examples: "delete task DroneHive PCB", "remove task finish PCB"
-
-- get_calendar_today: args {}
-  Show today's calendar events. Examples: "what's on my calendar today", "today's schedule", "any events today"
-
-- get_upcoming_events: args {"days": int}
-  Show upcoming events. days defaults to 7.
-  Examples: "upcoming events", "what's coming up this week", "next 7 days schedule"
 
 - create_calendar_event: args {"raw": string}
   Create a calendar event. raw is the full event description.
@@ -294,11 +228,6 @@ TOOLS:
   Update a project's status. status: active|paused|complete|blocked
   Use for: "mark project X as complete", "set project X to paused", "project X is blocked", "complete project X"
 
-- list_services: args {"node": string}
-  List all registered services on a node (and their capabilities).
-  node is optional — omit to list all services across all nodes.
-  Examples: "show services on storage-node", "what services does pi5 have", "list all services"
-
 - register_node_preset: args {"node": string, "preset": string}
   Register a named service preset on a node. Presets: nas, media-player, robot, esp32, web-server, drone.
   Examples: "register storage-node as NAS", "register pi-zero as media-player", "set up drone-01 as drone",
@@ -319,41 +248,13 @@ TOOLS:
   Rename a service on a node.
   Examples: "rename service samba to file-sharing on storage-node", "rename ssh to remote-access on remote-server"
 
-- open_location: args {"name": string}
-  Open a trusted folder or project in File Explorer. name is a location name or alias.
-  Examples: "open CMD-CTR folder", "show Downloads", "open DroneHive", "where is Brain63", "navigate to GitHub", "open Desktop"
-
-- find_files: args {"query": string, "extension": string, "location": string}
-  Search for files. extension is optional (stl, pdf, py, kicad_pcb, etc.). location is an optional trusted location name.
-  Examples: "find STL files", "find PCB files", "find python files in CMD-CTR", "find latest PDF", "find files related to storage-node", "show all KiCad projects", "find STL in DroneHive"
-
-- recent_files: args {"location": string}
-  Show newest files from trusted locations. location is optional.
-  Examples: "show recent files", "latest files in CMD-CTR", "recent DroneHive files"
-
 - open_kicad_project: args {"query": string, "latest": bool}
   Open a KiCad .kicad_pro project file by resolving indexed files first, then launching KiCad with the project path.
   Examples: "open Hive-FC project", "open MP3-Player project", "open keyboard_v1.3 project", "open latest KiCad project", "open KiCad project Hive-FC"
 
-- open_app: args {"name": string}
-  Launch a discovered or registered application by name or alias.
-  Examples: "open VS Code", "launch KiCad", "start Fusion 360", "open Chrome", "open obs", "open unity hub"
-
 - scan_apps: args {}
   Rescan Windows Start Menu shortcuts, desktop shortcuts, uninstall registry entries, and common install paths.
   Examples: "scan installed apps", "rescan apps", "discover programs"
-
-- show_app: args {"name": string}
-  Show registry metadata and launch candidates for a discovered app.
-  Examples: "show app obs", "show app unity", "lookup app blender"
-
-- list_locations: args {}
-  List all trusted locations (projects, important folders).
-  Examples: "show my folders", "list locations", "show trusted locations", "what folders do you know", "list projects"
-
-- list_apps: args {}
-  List all registered applications.
-  Examples: "show installed apps", "list my apps", "what apps can you open", "show applications", "what can you launch"
 
 - add_location: args {"name": string, "path": string, "aliases": string, "tags": string}
   Register a new trusted folder. path must be absolute.
@@ -362,32 +263,6 @@ TOOLS:
 - add_app: args {"name": string, "executable": string, "aliases": string, "category": string}
   Register a new application in the app registry.
   Examples: "add Blender app at C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe"
-
-- close_app: args {"name": string}
-  Gracefully close a running application. Sends WM_CLOSE, waits, verifies it actually exited.
-  Works for ANY registered app — no per-app logic.
-  Examples: "close Bambu Studio", "close Fusion 360", "quit OBS", "exit KiCad"
-
-- app_status: args {"name": string}
-  Check whether a registered application is currently running. Returns process count and PIDs.
-  Examples: "is Fusion running?", "app status OBS", "is KiCad open?", "check if Chrome is running"
-
-- list_running_apps: args {}
-  List all registered apps that are currently running. Registry-driven — no hardcoded names.
-  Examples: "show running apps", "what apps are running", "show launched apps", "list active applications"
-
-- show_app_runtime: args {"name": string}
-  Show detailed runtime state for a specific app: PID, window title, launch time, command.
-  Examples: "show app runtime Spotify", "show runtime for OBS", "show app runtime fusion"
-
-- open_url: args {"url": string}
-  Open an explicit URL or bare domain in the default browser.
-  Examples: "open github.com", "open https://youtube.com", "visit stackoverflow.com"
-
-- open_target: args {"target": string, "modifier": string}
-  Preference-aware resolver for "open X", "open X web", "open X app", "open X folder".
-  modifier: "" | "web" | "app" | "folder". Checks preferences → web aliases → app registry → locations.
-  Examples: "open github" (preference web), "open spotify web", "open spotify app", "open CMD-CTR"
 
 - set_launch_preference: args {"target": string, "preferred": string}
   Set the launch preference for a named target. preferred: "web" | "app" | "folder" | "auto".
@@ -401,17 +276,6 @@ TOOLS:
   List all configured launch preferences.
   Examples: "show launch preferences", "list preferences"
 
-- execute_capability: args {"capability": string, "node": string, "args": dict}
-  Execute a named capability on a node's service. capability is a dotted name like "media.play".
-  node is optional — if omitted, SILVIA will find the right service automatically.
-  args is optional extra parameters (e.g. {volume: 50} for media.volume).
-  Confirmation is required for risk_level high or critical capabilities.
-
-  Capability namespaces:
-  - media: media.play, media.pause, media.stop, media.next, media.previous, media.volume
-  - motion: motion.forward, motion.backward, motion.stop, motion.turn_left, motion.turn_right, motion.hover
-  - camera: camera.capture, camera.stream, camera.stream_stop
-  - system: system.start, system.stop, system.restart, system.status, system.reload
   - sensor: sensor.read, sensor.calibrate
   - battery: battery.status
   - gpio: gpio.set, gpio.get
@@ -849,18 +713,6 @@ TOOLS:
 - unified_memory_search: args {"query": string, "project": string}
   Search across all memory providers. project is optional.
   Use for: "why did we choose arch linux", "search memory for esp32", "find memories about power system"
-
-- list_workflows: args {}
-  Show all workflows (change requests). Examples: "show workflows", "list workflows", "show change requests"
-
-- show_pending_workflows: args {}
-  Show pending workflows awaiting review. Examples: "show pending workflows", "pending changes", "show waiting approvals"
-
-- show_workflow_history: args {}
-  Show completed/rejected/cancelled workflow history. Examples: "show workflow history", "completed workflows"
-
-- get_workflow: args {"code": string}
-  Show details for a specific workflow. Examples: "show WF-001", "get workflow WF-001"
 
 - approve_workflow: args {"code": string}
   Approve a pending workflow. Examples: "approve WF-001", "approve workflow WF-001"
@@ -3090,7 +2942,7 @@ _KG_PROJECT_RE = re.compile(
 
 # "record decision: ..." / "add lesson: ..." / "log milestone: ..."
 _MEM_RECORD_RE = re.compile(
-    r"^(?:record|add|log|note|save|capture)\s+"
+    r"^(?:record|add|log|note|save|capture|remember)\s+(?:this\s+|that\s+|a\s+|an\s+|new\s+)?"
     r"(?P<type>decision|lesson|milestone|failure|success|experiment|design\s*note|engineering\s*note|risk|assumption|retrospective)"
     r"(?:\s+for\s+(?P<proj1>[a-zA-Z0-9_\-\s]{1,30}?))?"
     r"\s*[:\-]\s*(?P<text>.+)$",
@@ -3098,13 +2950,20 @@ _MEM_RECORD_RE = re.compile(
 )
 
 # "show decisions for cyberdeck" / "show lessons for dronehive" / "show project memory cyberdeck"
+# A memory TYPE (decisions/lessons/…) or an explicit MEMORY keyword is REQUIRED — otherwise a
+# bare "what up" / "show X" / "get X" would be mis-read as "show memory for project X" and land
+# in the memory subsystem instead of conversation (V3.7 routing fix).
 _MEM_SHOW_RE = re.compile(
     r"^(?:show|list|display|get|what(?:\s+are\s+the)?)\s+"
-    r"(?:(?P<type>decisions?|lessons?(?:\s+learned)?|milestones?|failures?|successes?|risks?|assumptions?|retrospectives?|"
-    r"engineering\s+notes?|design\s+notes?|experiments?)\s+)?"
-    r"(?:for\s+|from\s+|on\s+|in\s+)?(?:the\s+)?"
-    r"(?:project\s+memory\s+for\s+|project\s+memory\s+|memory\s+for\s+|engineering\s+memory\s+(?:for\s+)?)?"
-    r"(?P<project>[a-zA-Z0-9_\-]{2,30})[\?\.!]?$",
+    r"(?:"
+    # (a) explicit memory TYPE, then the project: "show decisions for cyberdeck"
+    r"(?P<type>decisions?|lessons?(?:\s+learned)?|milestones?|failures?|successes?|risks?|assumptions?|retrospectives?|"
+    r"engineering\s+notes?|design\s+notes?|experiments?)"
+    r"\s+(?:for\s+|from\s+|on\s+|in\s+)?(?:the\s+)?(?:project\s+)?(?P<project>[a-zA-Z0-9_\-]{2,30})"
+    r"|"
+    # (b) explicit MEMORY keyword, then the project: "show project memory cyberdeck" / "memory for cyberdeck"
+    r"(?:project\s+memory|engineering\s+memory|memory)\s+(?:for\s+|from\s+)?(?:the\s+)?(?P<project2>[a-zA-Z0-9_\-]{2,30})"
+    r")[\?\.!]?$",
     re.I,
 )
 
@@ -3214,7 +3073,7 @@ def _regex_memory(query: str) -> dict | None:
     # Show for project
     m = _MEM_SHOW_RE.match(text)
     if m:
-        project = (m.group("project") or "").strip()
+        project = (m.group("project") or m.group("project2") or "").strip()
         raw_type = (m.group("type") or "").lower().strip()
         mem_type = _MEM_TYPE_NORM.get(raw_type, raw_type.replace(" ", "_")) if raw_type else ""
         return {"action": "call_tool", "name": "get_project_memory", "args": {"project": project, "type": mem_type, "query": ""}}
@@ -3363,8 +3222,10 @@ _EP_PLAN_RE = re.compile(
     re.I,
 )
 _EP_BOM_RE = re.compile(
-    r"^(?:generate|create|show|make|get)\s+(?:a\s+)?(?:bom|bill\s+of\s+materials)\s+(?:for\s+)?(?P<project>[a-zA-Z0-9_\-\s]{2,40})[\?\.!]?$|"
-    r"^(?:bom|bill\s+of\s+materials)\s+(?:for\s+)?(?P<project2>[a-zA-Z0-9_\-\s]{2,40})[\?\.!]?$",
+    # "bom status" is a hardware-import read (list_imports), not BOM generation,
+    # so the project capture must not swallow the bare word "status".
+    r"^(?:generate|create|show|make|get)\s+(?:a\s+)?(?:bom|bill\s+of\s+materials)\s+(?:for\s+)?(?!status\b)(?P<project>[a-zA-Z0-9_\-\s]{2,40})[\?\.!]?$|"
+    r"^(?:bom|bill\s+of\s+materials)\s+(?:for\s+)?(?!status\b)(?P<project2>[a-zA-Z0-9_\-\s]{2,40})[\?\.!]?$",
     re.I,
 )
 _EP_ROADMAP_RE = re.compile(
@@ -5410,8 +5271,9 @@ async def plan(query: str, allow_web: bool = False) -> dict:
         return {"action": "final"}
 
     # Only reach here when web is enabled and regex didn't match a specific tool.
+    from backend.app.orchestration.capability_registry import planner_capability_block
     messages = (
-        [{"role": "system", "content": SYSTEM_RULES}]
+        [{"role": "system", "content": SYSTEM_RULES + "\n\n" + planner_capability_block()}]
         + FEW_SHOTS
         + [{"role": "user", "content": query}]
     )

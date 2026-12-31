@@ -24,6 +24,12 @@ pause
 
 echo Stopping any existing llama service...
 "%LLAMA_EXE%" service stop >nul 2>&1
+:: A crashed service can leave a stale socket behind; while it exists every
+:: new service/serve fails with "couldn't bind HTTP server socket ... service.sock".
+if exist "%APPDATA%\llama.cpp\service.sock" (
+  echo Removing stale service socket...
+  del /f /q "%APPDATA%\llama.cpp\service.sock" >nul 2>&1
+)
 timeout /t 2 /nobreak >nul
 
 echo Starting LFM2.5-350M router on port %PORT% (CPU-only)...

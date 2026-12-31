@@ -49,6 +49,30 @@ class AgentSession:
 
 # ── Predefined agent profiles ─────────────────────────────────────────────────
 
+SUBAGENT_FRAMING = (
+    "\n\nYou are a subagent started by SILVIA for one task. You cannot see the "
+    "earlier conversation, and nobody can answer questions mid-task: decide "
+    "sensibly and note assumptions. Your final message is your report, so state "
+    "what you found or changed, with file paths, plainly."
+)
+
+# Never given to a subagent: it cannot ask the user (no one is watching) and
+# cannot spawn further agents (nesting is the parent's decision).
+SUBAGENT_DENIED_TOOLS = {"ask_user", "delegate"}
+
+
+def subagent_tool_names(config: SubagentConfig) -> list[str]:
+    """The exact tools a subagent may use. An empty allowlist means every
+    usable tool except the denied ones; max_tool_calls == 0 means none."""
+    if config.max_tool_calls == 0:
+        return []
+    from silvia.tools.registry import get_tool_registry
+    reg = get_tool_registry()
+    names = config.tools_allowed or [t.name for t in reg.list_tools() if reg._usable(t.name)]
+    return [n for n in names if n not in SUBAGENT_DENIED_TOOLS and reg.get(n) is not None
+            and reg._usable(n)]
+
+
 AGENT_PROFILES: dict[str, SubagentConfig] = {
     "general": SubagentConfig(
         role=AgentRole.WORKER,
@@ -202,8 +226,10 @@ class AgentManager:
         config = session.config
         session.status = TaskStatus.RUNNING
 
-        # Build system prompt
-        system = config.system_instructions or "You are a helpful AI assistant."
+        # Build system prompt. A subagent starts with no memory of the parent's
+        # conversation, so it is told so, and told how to report (framing from
+        # OpenCode's subagent tool, MIT, (c) 2025 opencode).
+        system = (config.system_instructions or "You are a helpful AI assistant.") + SUBAGENT_FRAMING
 
         messages = [
             ChatMessage.system(system),
@@ -220,22 +246,28 @@ class AgentManager:
         else:
             model_role = MR.WORKER
 
-        tool_names = config.tools_allowed if config.tools_allowed else None
+        tool_names = subagent_tool_names(config)
 
+        session._future = asyncio.ensure_future(asyncio.wait_for(
+            harness.run(
+                session.task,
+                messages,
+                model_role=model_role,
+                tool_names=tool_names,
+                max_iterations=15,
+                max_tool_calls=config.max_tool_calls,
+            ),
+            timeout=config.timeout_seconds,
+        ))
         try:
-            result = await asyncio.wait_for(
-                harness.run(
-                    session.task,
-                    messages,
-                    model_role=model_role,
-                    tool_names=tool_names,
-                    max_iterations=15,
-                ),
-                timeout=config.timeout_seconds,
-            )
+            result = await session._future
             session.result = result
             session.status = TaskStatus.COMPLETED
             return result
+        except asyncio.CancelledError:
+            session.status = TaskStatus.CANCELLED
+            session.error = "cancelled"
+            raise RuntimeError(f"Agent {agent_id} was cancelled")
         except asyncio.TimeoutError:
             session.error = f"Agent timed out after {config.timeout_seconds}s"
             session.status = TaskStatus.FAILED

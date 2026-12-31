@@ -12,8 +12,21 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from backend.app.services.execution_ledger import get_ledger
+from backend.app.orchestration.tracing import trace_store
 
 router = APIRouter(prefix="/observability", tags=["observability"])
+
+
+@router.get("/traces")
+async def obs_traces(limit: int = 20):
+    rows = trace_store.recent(limit=min(limit, 200))
+    return {"ok": True, "data": rows, "count": len(rows)}
+
+
+@router.get("/traces/{trace_id}")
+async def obs_trace(trace_id: str):
+    row = trace_store.get(trace_id)
+    return {"ok": row is not None, "data": row}
 
 
 @router.get("/recent")
