@@ -1,8 +1,7 @@
 """Tests for the tool registry and filesystem tools."""
 import asyncio
 import pytest
-from pathlib import Path
-from silvia.tools.registry import ToolRegistry, ToolDefinition, get_tool_registry
+from silvia.tools.registry import ToolRegistry
 
 
 @pytest.fixture

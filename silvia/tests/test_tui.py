@@ -148,7 +148,7 @@ def _collect(fn):
     return out, got
 
 
-def test_harness_emits_the_turn_as_events_and_streaming_changes_nothing(ws):
+def test_harness_emits_the_turn_as_events_and_streaming_changes_nothing(ws):  # noqa: F811 - fixture
     from silvia.orchestration.task import Task
     tmp_path = ws
 

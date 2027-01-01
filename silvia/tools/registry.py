@@ -243,7 +243,6 @@ class ToolRegistry:
             if cd_err:
                 return ToolResult(tool_name=name, success=False, output=None, error=cd_err)
         try:
-            perm.check_tool(name, arguments)
             await perm.approve_tool(name, arguments)
         except Exception as e:
             return ToolResult(tool_name=name, success=False, output=None, error=str(e))

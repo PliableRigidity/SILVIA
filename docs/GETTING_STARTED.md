@@ -152,7 +152,7 @@ effective values and where each comes from:
 
 ```powershell
 silvia config show      # each setting, its value and its environment variable
-silvia config paths     # where code, config, data, logs and models live
+silvia config paths     # where code, config, data, the TUI log and models live
 ```
 
 The settings you are most likely to change:

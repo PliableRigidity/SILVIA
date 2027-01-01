@@ -4,11 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 log = logging.getLogger(__name__)
 
@@ -220,8 +219,6 @@ class BenchmarkRunner:
         from silvia.inference.base import ChatMessage
         from silvia.inference.model_manager import get_model_manager
         from silvia.inference.model_registry import ModelRole
-        from silvia.routing.router import RouteCategory
-        from silvia.permissions.engine import PermissionError as SilviaPermError
 
         t0 = time.time()
         task_id = task_def["id"]

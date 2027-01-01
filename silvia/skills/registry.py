@@ -64,19 +64,16 @@ class SkillRegistry:
         scored.sort(key=lambda x: -x[0])
         return [s for _, s in scored[:limit]]
 
-    def import_from_path(self, path: str) -> SkillSpec:
+    def import_from_path(self, path: str, *, force: bool = False) -> SkillSpec:
+        """Install a skill from a local folder or file into the skills directory."""
         from pathlib import Path
-        p = Path(path)
-        spec = self._loader.load_from_path(p) if p.is_dir() else self._loader.load_from_file(p)
-        if spec is None:
-            raise ValueError(f"Could not load skill from {path}")
+        spec = self._loader.install(Path(path), force=force)
         self.register(spec)
         return spec
 
-    def import_from_git(self, repo_url: str, subdirectory: str = "") -> SkillSpec:
-        spec = self._loader.load_from_git(repo_url, subdirectory)
-        if spec is None:
-            raise ValueError(f"Could not load skill from {repo_url}")
+    def import_from_git(self, repo_url: str, subdirectory: str = "", *, force: bool = False) -> SkillSpec:
+        """Clone a skill and install it into the skills directory."""
+        spec = self._loader.load_from_git(repo_url, subdirectory, force=force)
         self.register(spec)
         return spec
 

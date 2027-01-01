@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from typing import Optional
 
 from silvia.inference.base import ChatMessage
@@ -21,24 +20,16 @@ from silvia.routing.router import SMALL_TALK_PATTERN as _SMALL_TALK  # noqa: E40
 def build_system_prompt(role: str | None = None) -> str:
     """Tell the model where it really is, so it stops guessing.
 
-    Only the date is included (not the time): a prompt that changes every
-    minute defeats llama.cpp's prompt-prefix cache. Time questions are answered
+    The session facts (directory, shell, roots, date) are shared with
+    subagents via silvia.orchestration.context. Time questions are answered
     locally by the router.
     """
-    import datetime
-    import os
-    import platform
-
     from silvia import config as cfg
+    from silvia.orchestration.context import computer, session_facts
     from silvia.skills.registry import get_skill_registry
     from silvia.tools.registry import get_tool_registry
 
-    cwd = os.getcwd()
-    system = f"{platform.system()} {platform.release()}"
-    shell = "cmd.exe" if os.name == "nt" else "/bin/sh"
-    now = datetime.datetime.now().astimezone()
-    read_roots = "; ".join(str(r) for r in cfg.FS_READ_ROOTS)
-    write_roots = "; ".join(str(r) for r in cfg.FS_WRITE_ROOTS)
+    system = computer()
     tools = ", ".join(sorted(get_tool_registry().names_for_role(role or "worker")))
     skills = [sk for sk in get_skill_registry().list_skills() if sk.description]
     skill_line = (
@@ -57,11 +48,7 @@ def build_system_prompt(role: str | None = None) -> str:
     return (
         "You are SILVIA, the user's personal engineering agent. You run directly "
         f"on their own {system} PC: not in a sandbox, a container or the cloud.\n\n"
-        "Session facts:\n"
-        f"- Working directory: {cwd} (relative paths start here)\n"
-        f"- Shell for execute_command: {shell}\n"
-        f"- File tools can read under {read_roots} and write under {write_roots}\n"
-        f"- Today: {now.strftime('%A %d %B %Y')} ({now.strftime('%Z')})\n\n"
+        f"{session_facts()}\n"
         "What you can do, in your own words if asked: read, search, create and "
         "edit files in the project; run commands on this PC, which also lets you "
         "inspect the machine itself (CPU, GPU, memory, disks, processes, network, "

@@ -32,11 +32,14 @@ sequenceDiagram
   - a fixed framing: you are a subagent, you cannot see the earlier
     conversation, nobody can answer questions mid-task, and your final
     message is your report;
+  - the session facts the main agent also gets
+    (`silvia/orchestration/context.py`): the computer, working directory,
+    shell, file roots and date;
   - the task, plus the optional context.
 
-  It does **not** get the main system prompt (working directory, roots,
-  OS), so the task text must carry the paths it needs. The `delegate`
-  description tells the model so.
+  It does not get the rest of the main system prompt or the conversation,
+  so the task text must carry the goal, constraints and specific files.
+  The `delegate` description tells the model so.
 - **Model:** a profile's `role` picks the tier: `planner` uses the
   orchestrator, every other profile the worker.
 - **Limits:**

@@ -12,7 +12,7 @@ Code: `silvia/meta_harness/experiment.py` (`MetaHarness`).
 flowchart LR
     B[baseline benchmark<br/>routing · instruction_following · permissions] --> P{propose one change}
     P -->|a model is online| LLM[ask the orchestrator or worker<br/>for a JSON change]
-    P -->|no model| HEU[heuristic:<br/>EXECUTION_PROFILE=worker_first]
+    P -->|no model, or an invalid proposal| HEU[heuristic:<br/>the next other execution profile]
     LLM --> C[candidate benchmark<br/>with the change applied to silvia.config]
     HEU --> C
     C --> D{improvement > 2 points?}
@@ -38,19 +38,18 @@ proposed change and its rationale, the scores and the timestamps.
   process, which then exits. No `.env` or file is written. To adopt a change,
   set the variable yourself.
 - **Rollback restores nothing.** It only re-labels the experiment.
-- **Only `config.py` attributes can be changed**, and only ones read at call
-  time take effect. The docstring's targets (system prompts, tool
-  descriptions, routing policies) are not implemented.
-- **The heuristic proposal is a no-op.** `worker_first` behaves exactly like
-  `full_routing` (see [ORCHESTRATION.md](ORCHESTRATION.md#execution-profiles)).
+- **Only the execution profile can be changed.** A model proposal is used only
+  if it sets `EXECUTION_PROFILE` to one of the real profiles other than the
+  current one; anything else falls back to the heuristic, which tries the
+  other profiles in turn. The docstring's other targets (system prompts, tool
+  descriptions) are not implemented.
 - **Narrow evaluation.** By default only the routing, instruction-following and
   permission categories run: 9 tasks, 5 of which need no model. One run per
   side at the configured temperature is noisy, so the 2-point threshold can
   accept noise.
 - **No isolation.** Benchmarks run against the live tree with no approver, as
   in [BENCHMARKING.md](BENCHMARKING.md#unattended-execution).
-- `META_TOKEN_BUDGET` and `META_EXPERIMENT_TIMEOUT` are defined but not
-  enforced.
+- No token or time budget per experiment.
 - No experiments have been run on this machine (`.meta_harness/` is empty).
 
 The harness improvements of December 2026 were made the manual way instead:

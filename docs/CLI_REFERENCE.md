@@ -14,7 +14,7 @@ Global options go **before** the command:
 |---|---|
 | `--version` | print the version (`4.0.0.dev0`) |
 | `--model worker\|orchestrator` | force the model tier for `chat` and `run` |
-| `--profile NAME` | override `SILVIA_PROFILE` for this run. The name is not validated, and only `worker_only` and `orchestrator_only` change anything (see [ORCHESTRATION.md](ORCHESTRATION.md#execution-profiles)) |
+| `--profile NAME` | override `SILVIA_PROFILE` for this run: `full_routing`, `worker_only` or `orchestrator_only` (see [ORCHESTRATION.md](ORCHESTRATION.md#execution-profiles)). Any other value exits with code 2 |
 
 Example: `silvia --model orchestrator run "summarise the README"`.
 
@@ -34,14 +34,14 @@ Example: `silvia --model orchestrator run "summarise the README"`.
 | `silvia agents run <profile> "task"` | run one subagent and print its `<subagent-result>` report | Working |
 | `silvia tools list [--category C]` | registered tools by category | Working |
 | `silvia skills list` | installed skills | Working |
-| `silvia skills import <path-or-git-url>` | import a skill. **Git URLs are copied into the skills folder; local paths are registered for that process only and do not persist** (known bug) | Partial |
+| `silvia skills import <source> [--force]` | install a skill folder, a skill's `.md` file, or a git URL into the skills folder. An installed skill of the same name is replaced only with `--force`. Exit code 1 on failure | Working (git import: unverified) |
 | `silvia benchmark run [--categories ...] [--tasks ...] [--repeat N] [--label L]` | run the benchmark suite (see [BENCHMARKING.md](BENCHMARKING.md)) | Working |
 | `silvia benchmark compare A B` | compare two saved runs by id or label | Working |
 | `silvia meta-harness run [--iterations N]` | run meta-harness experiments (see [META_HARNESS.md](META_HARNESS.md)) | Partial (prototype) |
 | `silvia meta-harness status` | experiment history | Working |
 | `silvia meta-harness promote <id>` / `rollback <id>` | accept or reject an experiment. Promotion affects only that process | Partial |
 | `silvia config show` | effective settings, each with the variable that sets it | Working |
-| `silvia config paths` | where code, config, runtime data, logs and models live | Working |
+| `silvia config paths` | where code, config, skills, runtime data, the TUI log, results and models live | Working |
 | `silvia server` | **not implemented**: says SILVIA has no background service yet, exits 2 | Placeholder, by design |
 
 ### `silvia run`
@@ -178,7 +178,7 @@ SILVIA reads them from the environment, then from `<SILVIA_HOME>/.env`.
 | Variable | Default | Used for |
 |---|---|---|
 | `SILVIA_HOME` | repository root | home for `.env`, skills, runtime data |
-| `SILVIA_PROFILE` | `full_routing` | execution profile |
+| `SILVIA_PROFILE` | `full_routing` | execution profile: `full_routing`, `worker_only` or `orchestrator_only` |
 | `SILVIA_TEMPERATURE` | `0.6` | sampling temperature (benchmarks: `0`) |
 | `SILVIA_CONFIRM_TOOLS` | `execute_command` | tools that ask before running |
 | `SILVIA_TOOL_RESULT_CHARS` | `12000` | characters of one tool result sent to the model |
@@ -207,14 +207,11 @@ SILVIA reads them from the environment, then from `<SILVIA_HOME>/.env`.
 | `SILVIA_GLYPHS` | auto | `unicode` or `ascii` TUI symbols |
 | `NO_COLOR` | unset | no colours in plain output |
 
-**Defined in `config.py` but not read by any code at this checkpoint:**
-`OLLAMA_BASE_URL`, `LLAMA_EXE`, `POLYSTRATA_ROOT`, `POLYSTRATA_CONFIG`,
-`POLYSTRATA_PYTHON`, `POLYSTRATA_SERVER`, `LLAMACPP_WORKER_PORT`,
-`LLAMACPP_ROUTER_PORT`, `LLM_REQUEST_TIMEOUT`, `TOOL_TIMEOUT_SECONDS`,
-`TASK_TIMEOUT_SECONDS`, `MAX_REPAIR_ATTEMPTS`, `COMMAND_OUTPUT_LIMIT`,
-`WEB_FETCH_TIMEOUT`, `META_TOKEN_BUDGET`, `META_EXPERIMENT_TIMEOUT`,
-`BENCHMARK_DIR`, plus the constants `DANGEROUS_COMMANDS`,
-`AUTO_APPROVE_TOOLS` and `TRACE_STORE`. Setting them has no effect. The launch
-scripts carry their own paths. `REQUIRE_APPROVAL_TOOLS` is read only by an
-inactive branch of `PermissionEngine.check_tool`; approvals are driven by
-`SILVIA_CONFIRM_TOOLS`.
+Every variable above is read by the code. Settings that nothing read were
+removed after the 2027-01-01 checkpoint: `OLLAMA_BASE_URL`, `LLAMA_EXE`,
+`POLYSTRATA_ROOT`/`_CONFIG`/`_PYTHON`/`_SERVER`, `LLAMACPP_WORKER_PORT`/`_ROUTER_PORT`,
+`LLM_REQUEST_TIMEOUT`, `TOOL_TIMEOUT_SECONDS`, `TASK_TIMEOUT_SECONDS`,
+`MAX_REPAIR_ATTEMPTS`, `COMMAND_OUTPUT_LIMIT`, `WEB_FETCH_TIMEOUT`,
+`META_TOKEN_BUDGET`, `META_EXPERIMENT_TIMEOUT` and `BENCHMARK_DIR`. Setting
+them never had an effect. The model launch scripts carry their own paths in
+their `set` lines.

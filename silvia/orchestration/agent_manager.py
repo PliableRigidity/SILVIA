@@ -6,7 +6,6 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any, Optional
 
 from silvia.inference.model_registry import ModelRole
@@ -174,7 +173,6 @@ class AgentManager:
         """Create a new agent session. Returns agent_id."""
         # Enforce depth limit
         depth = self._delegation_depth(parent_id)
-        from silvia import config as cfg
         if depth >= self._max_depth:
             raise RuntimeError(f"Maximum delegation depth {self._max_depth} exceeded")
 
@@ -232,7 +230,9 @@ class AgentManager:
         # Build system prompt. A subagent starts with no memory of the parent's
         # conversation, so it is told so, and told how to report (framing from
         # OpenCode's subagent tool, MIT, (c) 2025 opencode).
-        system = (config.system_instructions or "You are a helpful AI assistant.") + SUBAGENT_FRAMING
+        from silvia.orchestration.context import session_facts
+        system = ((config.system_instructions or "You are a helpful AI assistant.")
+                  + SUBAGENT_FRAMING + "\n\n" + session_facts(include_computer=True))
 
         messages = [
             ChatMessage.system(system),

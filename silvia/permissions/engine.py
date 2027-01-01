@@ -47,12 +47,10 @@ class PermissionEngine:
         self,
         read_roots: list[Path] | None = None,
         write_roots: list[Path] | None = None,
-        auto_approve: bool = True,
     ):
         from silvia import config as cfg
         self._read_roots: list[Path] = read_roots or cfg.FS_READ_ROOTS
         self._write_roots: list[Path] = write_roots or cfg.FS_WRITE_ROOTS
-        self._auto_approve: bool = auto_approve
         self._audit: list[dict] = []
         # async (tool_name, arguments) -> bool; set by interactive front-ends.
         self._approver = None
@@ -98,12 +96,6 @@ class PermissionEngine:
             self._deny(str(path), f"path traversal escape from {base_resolved}")
         return resolved
 
-    def check_tool(self, tool_name: str, arguments: dict) -> None:
-        """High-level check for a named tool call."""
-        from silvia import config as cfg
-        if not self._auto_approve and tool_name in cfg.REQUIRE_APPROVAL_TOOLS:
-            self._prompt(tool_name, arguments)
-
     def set_approver(self, approver) -> None:
         """Attach (or with None, detach) an async ``(tool, args) -> bool`` callback."""
         self._approver = approver
@@ -147,7 +139,3 @@ class PermissionEngine:
         log.info(msg)  # the caller reports it; refusals are expected
         self.record("permission", what, "denied", False)
         raise PermissionError(msg)
-
-    def _prompt(self, tool: str, arguments: dict) -> None:
-        # In auto-approve mode this is a no-op; in interactive mode we'd ask the user.
-        pass

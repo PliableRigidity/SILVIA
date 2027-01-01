@@ -23,9 +23,8 @@ Defined in `silvia/inference/model_registry.py` (`build_default_registry`):
   [ORCHESTRATION.md](ORCHESTRATION.md)). With it offline, the deterministic
   rules route, which is the tested configuration.
 
-`InferenceBackend` also lists `ollama`, but no Ollama client exists: the model
-manager raises `Unknown backend` for it. Ollama is used only by the separate
-CMD-CTR backend.
+`InferenceBackend` has two values, `polystrata` and `llamacpp`. Ollama is
+used only by the separate CMD-CTR backend.
 
 ## Clients
 
@@ -131,8 +130,8 @@ are not part of this repository.
 The `.bat` scripts and some `config.py` defaults hold this development
 machine's paths: `llama.exe` under `%LOCALAPPDATA%\Microsoft\WindowsApps`, and
 PolyStrata under `C:\Users\IshaanV\PolyStrata-main`. On another machine, edit
-the `set` lines of the scripts. The matching `config.py` settings
-(`LLAMA_EXE`, `POLYSTRATA_*` paths) are not used by any code.
+the `set` lines of the scripts. SILVIA itself reaches the servers only over
+HTTP (`POLYSTRATA_BASE_URL`, `LLAMACPP_WORKER_URL`, `LLAMACPP_ROUTER_URL`).
 
 ## Adding an inference backend
 

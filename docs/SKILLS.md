@@ -39,8 +39,22 @@ Use `execute_command` to run these git commands: ...
 |---|---|---|
 | Built-in | `silvia/skills/examples/` (one skill: `git-helper`) | Working |
 | User-installed | `SILVIA_SKILLS_DIR`, default `<home>/.agents/skills/` (each subfolder with a `SKILL.md`) | Working |
-| `silvia skills import <git-url>` | clones (depth 1) and copies the folder into the skills directory | Working (implemented, not exercised at this checkpoint) |
-| `silvia skills import <path>` | **registers the skill for the current process only.** It is not copied, so a later `silvia skills list` won't show it. Copy the folder into `.agents/skills/` yourself instead | Partial, known bug |
+| `silvia skills import <folder>` | copies the folder (minus `.git`) into the skills directory as `<name>/` | Working |
+| `silvia skills import <file.md>` | copies just that file, as `<name>/SKILL.md` | Working |
+| `silvia skills import <git-url>` | clones (depth 1), then installs like a folder | Implemented, not exercised with a real repository |
+
+Installing:
+- The skill's `name` becomes its folder name, so it must be a plain name:
+  letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most
+  64 characters. A name like `../x` is refused, so it can't write outside the
+  skills directory.
+- A skill with the same name that is already installed is replaced only with
+  `--force`.
+- The copy is staged in a hidden folder and moved into place at the end. An
+  interrupted install leaves that hidden folder, which is never loaded as a
+  skill.
+- Failures (no `SKILL.md`, a bad name, a failed clone) exit with code 1 and
+  say why.
 
 ## How the model uses skills
 

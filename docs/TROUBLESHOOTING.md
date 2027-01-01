@@ -31,63 +31,68 @@ silvia config show # effective settings
 | `web_search` is missing | `SEARXNG_URL` not set | set it to a SearXNG instance |
 | WSL: models offline | servers run on Windows | with mirrored networking `127.0.0.1` works; otherwise set `LLAMACPP_WORKER_URL` / `POLYSTRATA_BASE_URL` to the Windows host |
 | Something went wrong in the TUI and nothing was printed | the TUI logs to a file, not the screen | `.silvia\tui.log` |
-| A skill imported from a folder is gone next time | known bug (below) | copy the folder into `.agents\skills\` |
+| `skills import` says a skill "is already installed" | a skill with that name is in the skills folder | `silvia skills import <source> --force` replaces it |
 
 ## Known issues
 
-At the 2027-01-01 checkpoint. ⚠ = affects correctness or safety.
+At the 2027-01-01 checkpoint, updated after the Phase 1 fixes. ⚠ = affects
+correctness or safety.
 
 **Functionality**
-1. ⚠ `silvia skills import <local path>` reports success but doesn't persist
-   the skill; only git imports are copied into the skills folder.
-2. ⚠ The meta-harness's `promote` changes settings only in the exiting
-   process, and `rollback` restores nothing. Its heuristic proposal
-   (`EXECUTION_PROFILE=worker_first`) is a no-op. See
+1. ⚠ The meta-harness's `promote` changes settings only in the exiting
+   process, and `rollback` restores nothing. See
    [META_HARNESS.md](META_HARNESS.md).
-3. The execution profiles `worker_first` and `orchestrator_with_worker` are
-   accepted but behave like `full_routing`. `--profile` accepts any string.
-4. The router-model routing path is unverified:
-   - it skips the profile check;
-   - its DIRECT answer yields a canned local reply.
-5. Subagents run sequentially, never in parallel.
-   `max_tokens_budget`, `output_format` and `working_directory` in
-   `SubagentConfig` are unused. Subagents don't receive the main system
-   prompt's facts (working directory, roots, OS).
-6. `silvia run` doesn't route, so local answers (time, date, greetings) still
+2. The router-model routing path is covered by unit tests with a scripted
+   model, but the real LFM2.5-350M has not been benchmarked with SILVIA.
+3. Subagents run sequentially, never in parallel. `max_tokens_budget`,
+   `output_format` and `working_directory` in `SubagentConfig` are unused.
+4. `silvia run` doesn't route, so local answers (time, date, greetings) still
    go to a model.
-7. Seventeen `config.py` environment settings and three constants are defined but read by no code (listed in
-   [CLI_REFERENCE.md](CLI_REFERENCE.md#environment-variables)).
-   `logs/silvia/` is listed by `config paths` but never written.
-   `Harness.verify()` is never called.
-8. `InferenceBackend.OLLAMA` exists without a client.
-9. The model registry's display names and the orchestrator's 131,072 context
+5. `Harness.verify()` is never called.
+6. The model registry's display names and the orchestrator's 131,072 context
    are fixed strings. Changing `MODEL_*` doesn't update them.
 
 **Platform**
 
-10. The model launch scripts are Windows-only and hold this machine's paths.
-11. The system prompt's hardware hints (PowerShell, `wmic`) are Windows-specific,
-    even on Linux.
-12. The TUI was tested in the Windows console (PowerShell) and under a Linux pty
-    in WSL. It was not tested interactively in Windows Terminal, over SSH or
-    on native Linux. No Linux venv (`.venv-linux`) exists on this machine yet.
+7. The model launch scripts are Windows-only and hold this machine's paths.
+8. The system prompt's hardware hints (PowerShell, `wmic`) are Windows-specific,
+   even on Linux.
+9. The TUI was tested in the Windows console (PowerShell) and under a Linux pty
+   in WSL. It was not tested interactively in Windows Terminal, over SSH or
+   on native Linux. No Linux venv (`.venv-linux`) exists on this machine yet.
 
 **Security** (details in [SECURITY.md](SECURITY.md#known-limitations))
 
-13. ⚠ The benchmark and meta-harness run commands without approval.
-14. ⚠ Approved commands are not confined to the folder roots, and the
+10. ⚠ The benchmark and meta-harness run commands without approval.
+11. ⚠ Approved commands are not confined to the folder roots, and the
     dangerous-command check is a blocklist.
-15. Root checks compare path strings, so letter-case differences on Windows can
+12. Root checks compare path strings, so letter-case differences on Windows can
     cause false denials.
-16. `web_fetch` blocks only some private address ranges.
-17. The permission audit list is in memory only.
+13. `web_fetch` blocks only some private address ranges.
+14. The permission audit list is in memory only.
 
 **Quality**
 
-18. The 8B worker varies between runs at temperature 0. This checkpoint's
+15. The 8B worker varies between runs at temperature 0. This checkpoint's
     single worker run scored 32/36 (BM-016, BM-041, BM-051, BM-091 failed).
     Re-running those four on the committed and the new code gave identical
     results, so this is variance, not a regression. See
     [BENCHMARKING.md](BENCHMARKING.md#results-on-record).
-19. Test isolation: `silvia.cli.session` can keep a test's stubbed model
-    manager (see [DEVELOPMENT.md](DEVELOPMENT.md#tests)).
+16. Test isolation: module-level singletons (`silvia.cli.session`'s model
+    manager, the permission engine) can carry one test's stubs or roots into
+    the next (see [DEVELOPMENT.md](DEVELOPMENT.md#tests)).
+
+**Resolved after the checkpoint (Phase 1 fixes)**
+- `silvia skills import <folder>` now installs the skill into the skills
+  folder, so it persists. It also refuses names that aren't plain folder names
+  and replaces an installed skill only with `--force`.
+- The no-op profiles `worker_first` and `orchestrator_with_worker` were
+  removed. Unknown profiles are refused with exit code 2, and the meta-harness
+  proposes only real profiles.
+- The router-model path applies the execution profile, and its DIRECT answer
+  is used only when the rules agree.
+- Subagents receive the session facts (computer, working directory, shell,
+  roots, date).
+- The unused settings, the inactive `check_tool` approval branch and the
+  client-less `ollama` backend value were removed. `config paths` shows the
+  real TUI log instead of the unused `logs/silvia/`.

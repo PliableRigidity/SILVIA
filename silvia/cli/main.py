@@ -29,6 +29,8 @@ import os
 import asyncio
 import sys
 
+from silvia.config import EXECUTION_PROFILES as _PROFILES
+
 
 def _serve_args(serve_p: argparse.ArgumentParser) -> None:
     serve_p.add_argument(
@@ -61,7 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=__doc__,
     )
     p.add_argument("--version", action="version", version=f"SILVIA {__version__}")
-    p.add_argument("--profile", default=None, help="Execution profile override")
+    p.add_argument("--profile", default=None, choices=list(_PROFILES),
+                   help="Execution profile: " + " | ".join(_PROFILES) + " (default: SILVIA_PROFILE)")
     p.add_argument(
         "--model", default=None, choices=["worker", "orchestrator"],
         help="Force a model tier (worker|orchestrator)",
@@ -118,7 +121,9 @@ def build_parser() -> argparse.ArgumentParser:
     skills_sub = skills_p.add_subparsers(dest="skills_command")
     skills_sub.add_parser("list", help="List installed skills")
     skills_import = skills_sub.add_parser("import", help="Import a skill from path or git URL")
-    skills_import.add_argument("source", help="Local path or git URL")
+    skills_import.add_argument("source", help="Skill folder, SKILL.md file, or git URL")
+    skills_import.add_argument("--force", action="store_true",
+                               help="Replace an installed skill with the same name")
 
     bench_p = subs.add_parser("benchmark", help="Benchmark suite: run, compare")
     bench_sub = bench_p.add_subparsers(dest="bench_command")
@@ -188,9 +193,13 @@ def main() -> None:
     args = parser.parse_args()
 
     # Apply global overrides
+    import silvia.config as cfg
     if args.profile:
-        import silvia.config as cfg
         cfg.EXECUTION_PROFILE = args.profile
+    if cfg.EXECUTION_PROFILE not in cfg.EXECUTION_PROFILES:
+        print(f"silvia: SILVIA_PROFILE={cfg.EXECUTION_PROFILE!r} is not an execution profile; "
+              f"use one of: {', '.join(cfg.EXECUTION_PROFILES)}", file=sys.stderr)
+        sys.exit(2)
 
     command = args.command or "chat"
 
@@ -430,7 +439,7 @@ def _cmd_config(args) -> None:
             ("config file", cfg.ENV_FILE, "exists" if cfg.ENV_FILE.exists() else "not present"),
             ("skills", cfg.SKILLS_DIR, "SILVIA_SKILLS_DIR"),
             ("runtime data", cfg.RUNTIME_DIR, "SILVIA_RUNTIME_DIR"),
-            ("logs", cfg.LOG_DIR, ""),
+            ("TUI log", cfg.RUNTIME_DIR / "tui.log", "SILVIA_LOG_LEVEL"),
             ("benchmark results", cfg.BENCHMARK_RESULTS_DIR, ""),
             ("meta-harness", cfg.META_HARNESS_DIR, ""),
             ("model cache", cfg._LLAMA_CACHE, "LLAMA_CACHE, managed by llama.exe"),
@@ -724,18 +733,18 @@ async def _cmd_skills(args) -> None:
     elif sub == "import":
         source = args.source
         d.info(f"Importing skill from: {source}")
+        force = getattr(args, "force", False)
         try:
-            if source.startswith("http") or source.startswith("git@"):
-                spec = reg.import_from_git(source)
+            if source.startswith(("http://", "https://", "git@", "ssh://")):
+                spec = reg.import_from_git(source, force=force)
             else:
-                spec = reg.import_from_path(source)
-            d.info(f"Imported: {spec.name} v{spec.version}")
-            issues = spec.compatibility_issues()
-            if issues:
-                for issue in issues:
-                    d.warn(issue)
+                spec = reg.import_from_path(source, force=force)
         except Exception as e:
             d.error(f"Import failed: {e}")
+            sys.exit(1)
+        d.info(f"Installed: {spec.name} v{spec.version} -> {spec.source_path.parent}")
+        for issue in spec.compatibility_issues():
+            d.warn(issue)
 
 
 def _load_run(ref: str) -> dict:

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
 
 
 class ModelRole(str, Enum):
@@ -15,7 +14,6 @@ class ModelRole(str, Enum):
 class InferenceBackend(str, Enum):
     POLYSTRATA = "polystrata"
     LLAMACPP = "llamacpp"
-    OLLAMA = "ollama"
 
 
 @dataclass

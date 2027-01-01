@@ -16,7 +16,7 @@ CMD-CTR/
 │   ├── events.py               event bus for the UI
 │   ├── cli/                    main.py (argparse commands), session.py (Conversation, plain chat), display.py
 │   ├── tui/                    app.py (prompt_toolkit app), state.py (LiveState), render.py (Rich), commands.py (slash commands)
-│   ├── orchestration/          harness.py (agent loop), agent_manager.py (subagents), task.py
+│   ├── orchestration/          harness.py (agent loop), agent_manager.py (subagents), context.py (session facts), task.py
 │   ├── routing/                router.py (rules + optional router model)
 │   ├── inference/              base.py (types, streaming), llamacpp.py, polystrata.py, model_registry.py, model_manager.py
 │   ├── tools/                  registry.py + fs.py, process.py, system.py, research.py, coordination.py
@@ -24,7 +24,7 @@ CMD-CTR/
 │   ├── skills/                 loader.py, registry.py, examples/git-helper/SKILL.md
 │   ├── benchmark/              runner.py, tasks/task_suite.py, fixtures/, diagnose_gpu.py
 │   ├── meta_harness/           experiment.py
-│   └── tests/                  pytest suite (215 tests)
+│   └── tests/                  pytest suite (235 tests)
 ├── scripts/                    model launchers (.bat), install_silvia_command.ps1/.sh
 ├── docs/                       this documentation; docs/backend/ = the older CMD-CTR backend docs
 ├── pyproject.toml              packaging for silvia/ only
@@ -51,7 +51,7 @@ The editable install means edits apply immediately, with no reinstall
 ## Tests
 
 ```powershell
-.venv\Scripts\python -m pytest silvia/tests -q          # SILVIA: 215 tests, ~15 s, no models needed
+.venv\Scripts\python -m pytest silvia/tests -q          # SILVIA: 235 tests, ~15 s, no models needed
 python -m pytest backend/tests -q                        # CMD-CTR backend: 377 tests (system Python: needs FastAPI, not in .venv)
 ```
 
@@ -69,6 +69,10 @@ prompt_toolkit's `create_pipe_input` and `DummyOutput` for the TUI. Pitfalls:
 - `silvia.cli.session` binds `get_model_manager` at import. A test that
   monkeypatches the module function before session is first imported can
   leak its stub, so give a `Conversation` in a test a fresh `ModelManager()`.
+- `Harness()` creates the permission-engine singleton from the current
+  `cfg.FS_*_ROOTS`. A test that patches the roots and builds a harness must
+  also patch `silvia.permissions.engine._instance` to `None`, or later tests
+  inherit its temporary roots.
 - Tests that touch files use the `ws` fixture, which points the roots at
   `tmp_path`.
 
@@ -127,8 +131,7 @@ Rules that kept the harness reliable:
 | `silvia status`, `silvia doctor` | model availability, real context size, roots, configuration |
 | `silvia run --json` | machine-readable answer plus tool-call outcomes |
 
-`config paths` lists `logs/silvia/`, but nothing writes there at this
-checkpoint.
+`silvia config paths` lists these locations, including the TUI log.
 
 The headless TUI driver used during development sends keys through a pipe
 and reads the renderer's screen buffer; see `test_tui.py` for the pattern.

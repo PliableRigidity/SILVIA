@@ -6,7 +6,7 @@ from silvia.permissions.engine import PermissionEngine, PermissionError
 
 @pytest.fixture
 def perm(tmp_path):
-    return PermissionEngine(read_roots=[tmp_path], write_roots=[tmp_path], auto_approve=True)
+    return PermissionEngine(read_roots=[tmp_path], write_roots=[tmp_path])
 
 
 def test_read_allowed_in_root(perm, tmp_path):

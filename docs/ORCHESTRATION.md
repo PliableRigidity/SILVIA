@@ -13,7 +13,7 @@ Each chat message is classified into one category:
 | `DIRECT` | answered locally, no model call: greetings, small talk ("how are you"), "what time / date is it", thanks, bye |
 | `WORKER` | the worker model (the default) |
 | `ORCHESTRATOR` | the orchestrator model |
-| `UNCERTAIN` | only the router model can return it; treated as WORKER |
+| `UNCERTAIN` | only the router model can return it; the rules then decide |
 
 ### Strategies
 
@@ -35,12 +35,15 @@ The rules, in order:
    commands, git, install) and as the default for everything else.
 
 The router model is asked for one word (DIRECT, WORKER, ORCHESTRATOR or
-UNCERTAIN), with the rules as fallback on errors or unknown words.
+UNCERTAIN); trailing punctuation is ignored. The rules decide instead when:
+- the execution profile forces a tier (the model isn't asked at all);
+- the model answers UNCERTAIN, an unknown word, or the request fails.
 
-Known gaps in the router-model path:
-- it skips the execution-profile check;
-- a `DIRECT` answer from it produces the canned local reply even for text the
-  rules would not call DIRECT.
+A DIRECT answer is accepted only when the rules also call the message DIRECT,
+because DIRECT means a canned local reply: if the model calls "read main.py"
+DIRECT, the request goes to the worker instead. These behaviours are
+unit-tested with a scripted router; the real LFM2.5-350M path has still not
+been benchmarked.
 
 ### Choosing the tier
 
@@ -59,12 +62,16 @@ to the orchestrator only without `--model`.
 
 | Profile | Effect |
 |---|---|
-| `full_routing` (default) | the rules above |
+| `full_routing` (default) | the rules above (or the router model) |
 | `worker_only` | every non-forced request is classified WORKER (no DIRECT replies) |
 | `orchestrator_only` | every request is classified ORCHESTRATOR |
-| `orchestrator_with_worker`, `worker_first` | **accepted but no different from `full_routing`**: no code reads them |
 
-The tier fallback still applies under every profile.
+Any other value is refused at startup (exit code 2): `--profile` lists the
+three choices, and an unknown `SILVIA_PROFILE` is named in the error.
+
+Profiles choose the *route*; they don't pin the tier. The offline fallback to
+the other tier and the worker → orchestrator escalation still apply under
+every profile.
 
 ## The agent loop
 

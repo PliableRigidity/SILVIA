@@ -92,3 +92,37 @@ def test_independent_contexts(manager):
 
     assert s1.config.system_instructions != s2.config.system_instructions
     assert s1.task.task_id != s2.task.task_id
+
+
+def test_subagent_prompt_carries_the_session_facts(manager, monkeypatch, tmp_path):
+    """A subagent can't see the parent's system prompt, so it gets the same
+    facts (computer, working directory, shell, roots, date) in its own."""
+    import asyncio
+    import os
+    import silvia.config as cfg
+    from silvia.orchestration.agent_manager import SUBAGENT_FRAMING
+    monkeypatch.setattr(cfg, "FS_READ_ROOTS", [tmp_path])
+    monkeypatch.setattr(cfg, "FS_WRITE_ROOTS", [tmp_path / "out"])
+    # Harness() creates the permission-engine singleton from these roots:
+    # drop it afterwards so later tests don't inherit tmp_path as their roots.
+    import silvia.permissions.engine as perm_mod
+    monkeypatch.setattr(perm_mod, "_instance", None)
+    seen = {}
+
+    async def fake_run():
+        return "report"
+
+    def fake_start(harness, session, messages, model_role, tool_names, config):
+        seen["messages"] = messages
+        return asyncio.ensure_future(fake_run())
+
+    monkeypatch.setattr(manager, "_start", fake_start)
+    agent_id = manager.spawn_agent("explorer", "find the config loader")
+    assert asyncio.run(manager.run_agent(agent_id)) == "report"
+    system = seen["messages"][0].content
+    assert system.startswith(AGENT_PROFILES["explorer"].system_instructions)
+    assert SUBAGENT_FRAMING in system
+    assert f"Working directory: {os.getcwd()}" in system
+    assert f"read under {tmp_path} and write under {tmp_path / 'out'}" in system
+    assert "- Computer: the user's own" in system and "- Today: " in system
+    assert seen["messages"][-1].content == "find the config loader"

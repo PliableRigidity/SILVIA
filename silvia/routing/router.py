@@ -93,18 +93,21 @@ class Router:
     def __init__(self):
         self._llm_router_enabled = False  # Set True when LFM2.5-350M is available
 
-    def route(self, text: str) -> RouteDecision:
-        """Classify a request using deterministic rules."""
+    @staticmethod
+    def _profile_route() -> Optional[RouteDecision]:
+        """The decision an execution profile forces, if any (cfg.EXECUTION_PROFILES)."""
         from silvia import config as cfg
         profile = cfg.EXECUTION_PROFILE
-        # Profile overrides
         if profile == "worker_only":
             return RouteDecision(RouteCategory.WORKER, 1.0, "profile=worker_only")
         if profile == "orchestrator_only":
             return RouteDecision(RouteCategory.ORCHESTRATOR, 1.0, "profile=orchestrator_only")
+        return None
 
-        # Deterministic rules (always run, never fail)
-        return self._rule_based_route(text)
+    def route(self, text: str) -> RouteDecision:
+        """Classify a request using deterministic rules."""
+        # Profile overrides, then the deterministic rules (always run, never fail)
+        return self._profile_route() or self._rule_based_route(text)
 
     def _rule_based_route(self, text: str) -> RouteDecision:
         # Direct — no model needed
@@ -133,6 +136,9 @@ class Router:
         from silvia.inference.model_registry import ModelRole
         from silvia.inference.base import ChatMessage
 
+        forced = self._profile_route()
+        if forced:
+            return forced
         mm = get_model_manager()
         if not mm.is_available(ModelRole.ROUTER):
             return self.route(text)
@@ -154,14 +160,24 @@ class Router:
                 max_tokens=10,
             )
             cat_text = (result.content or "").strip().upper()
-            # Extract first word
-            cat_word = cat_text.split()[0] if cat_text else "WORKER"
+            # The first word, without punctuation ("WORKER." is common)
+            cat_word = cat_text.split()[0].strip(".,:;!\"'*`") if cat_text else "WORKER"
             try:
                 cat = RouteCategory(cat_word)
-                return RouteDecision(cat, 0.9, "llm_router")
             except ValueError:
                 log.warning("LLM router returned unknown category: %s", cat_word)
                 return self.route(text)
+            if cat == RouteCategory.UNCERTAIN:
+                return self.route(text)
+            if cat == RouteCategory.DIRECT:
+                # A DIRECT reply is a canned local answer (time, greeting), so it
+                # is only right when the rules also recognise the message: the
+                # router model calling "read main.py" DIRECT must not answer it.
+                rules = self._rule_based_route(text)
+                if rules.category == RouteCategory.DIRECT:
+                    return rules
+                return RouteDecision(RouteCategory.WORKER, 0.6, "llm_router said DIRECT; not a local request")
+            return RouteDecision(cat, 0.9, "llm_router")
         except Exception as e:
             log.warning("LLM router failed: %s, falling back to rules", e)
             return self.route(text)

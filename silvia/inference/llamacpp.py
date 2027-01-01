@@ -149,7 +149,6 @@ class LlamaCppClient(InferenceClient):
                     body = (await resp.aread()).decode("utf-8", "replace")
                     raise RuntimeError(f"llama.cpp returned {resp.status_code}: {body[:300]}")
                 ttft_set = False
-                t0 = time.monotonic()
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue

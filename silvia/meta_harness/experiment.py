@@ -10,16 +10,12 @@ Phase 2 (future): harness code changes in isolated worktrees.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import shutil
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
 from typing import Any, Optional
 
 log = logging.getLogger(__name__)
@@ -32,6 +28,14 @@ class ExperimentStatus(str, Enum):
     ACCEPTED = "accepted"
     REJECTED = "rejected"
     FAILED = "failed"
+
+
+def _valid_change(change: object) -> bool:
+    """Only changes the benchmark can apply: a real profile for EXECUTION_PROFILE."""
+    from silvia import config as cfg
+    return (isinstance(change, dict) and set(change) == {"EXECUTION_PROFILE"}
+            and change["EXECUTION_PROFILE"] in cfg.EXECUTION_PROFILES
+            and change["EXECUTION_PROFILE"] != cfg.EXECUTION_PROFILE)
 
 
 @dataclass
@@ -204,7 +208,6 @@ class MetaHarness:
         """Propose a candidate improvement. Uses model if available, else heuristic."""
         from silvia.inference.model_manager import get_model_manager
         from silvia.inference.model_registry import ModelRole
-        from silvia.inference.base import ChatMessage
 
         mm = get_model_manager()
 
@@ -220,6 +223,7 @@ class MetaHarness:
         return self._heuristic_proposal(baseline_results)
 
     async def _propose_with_model(self, baseline_results: dict, client) -> CandidateChange:
+        from silvia import config as cfg
         from silvia.inference.base import ChatMessage
 
         failed_cats = [
@@ -240,7 +244,8 @@ class MetaHarness:
             '"description": "one-line description", '
             '"rationale": "why this will help", '
             '"change": {"CONFIG_KEY": "new_value"}}\n'
-            "Only suggest changes to: EXECUTION_PROFILE"
+            "Only suggest changes to EXECUTION_PROFILE, with one of these values: "
+            + ", ".join(p for p in cfg.EXECUTION_PROFILES if p != cfg.EXECUTION_PROFILE)
         )
 
         result = await client.chat(
@@ -255,24 +260,37 @@ class MetaHarness:
             m = re.search(r'\{.*\}', result.content, re.DOTALL)
             if m:
                 data = json.loads(m.group())
-                return CandidateChange(
-                    target=data.get("target", "routing_policy"),
-                    description=data.get("description", "Model-proposed change"),
-                    rationale=data.get("rationale", ""),
-                    change=data.get("change", {}),
-                )
+                change = data.get("change", {})
+                if _valid_change(change):
+                    return CandidateChange(
+                        target=data.get("target", "routing_policy"),
+                        description=data.get("description", "Model-proposed change"),
+                        rationale=data.get("rationale", ""),
+                        change=change,
+                    )
+                log.warning("Ignoring model proposal that is not a valid change: %s", change)
         except Exception:
             pass
 
         return self._heuristic_proposal({})
 
     def _heuristic_proposal(self, baseline_results: dict) -> CandidateChange:
-        """Deterministic fallback proposal when no model is available."""
+        """Deterministic fallback when no model can propose: try the next profile.
+
+        The profiles cycle in cfg.EXECUTION_PROFILES order, so successive
+        iterations compare each real alternative to the current one.
+        """
+        from silvia import config as cfg
+        profiles = list(cfg.EXECUTION_PROFILES)
+        current = cfg.EXECUTION_PROFILE if cfg.EXECUTION_PROFILE in profiles else profiles[0]
+        tried = sum(1 for e in self._experiments if e.candidate is not None)
+        others = [p for p in profiles if p != current]
+        nxt = others[tried % len(others)]
         return CandidateChange(
             target="routing_policy",
-            description="Test worker_first profile for routing tasks",
-            rationale="Worker_first reduces orchestrator overhead for simple tasks",
-            change={"EXECUTION_PROFILE": "worker_first"},
+            description=f"Test the {nxt} execution profile",
+            rationale=f"Compare {nxt} routing with the current {current} profile",
+            change={"EXECUTION_PROFILE": nxt},
         )
 
     # ── History ────────────────────────────────────────────────────────────────

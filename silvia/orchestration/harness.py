@@ -6,7 +6,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Any, AsyncIterator, Optional
+from typing import AsyncIterator
 
 from silvia.inference.base import ChatMessage, CompletionResult, ToolCall
 from silvia.inference.model_manager import ModelManager, get_model_manager
@@ -443,7 +443,6 @@ class Harness:
     # ── Escalation ─────────────────────────────────────────────────────────────
 
     def _should_escalate(self, task: Task, result: CompletionResult) -> bool:
-        from silvia import config as cfg
         # Escalate if content explicitly requests it
         content_lower = (result.content or "").lower()
         escalation_phrases = [
