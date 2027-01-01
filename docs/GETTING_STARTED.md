@@ -14,7 +14,7 @@ option and key is listed in [CLI_REFERENCE.md](CLI_REFERENCE.md).
 | Orchestrator model server | PolyStrata (a separate project, not in this repository) serving Ornith 1.5 35B-A3B |
 | GPU | The defaults assume an NVIDIA GPU (worker `-ngl 35`). Developed and tested on an RTX 4090 Laptop GPU (16 GB VRAM). The orchestrator's memory needs depend on the PolyStrata configuration and are not measured here |
 | git | Needed only for `silvia skills import <git-url>` |
-| Optional | SearXNG (enables `web_search`); the LFM2.5-350M router model |
+| Optional | SearXNG (enables `web_search`). The LFM2.5-350M router model is downloaded like the worker and served by the same service |
 
 SILVIA still starts with no model online. `silvia status`, `doctor`, `tools`,
 `skills`, `agents list` and `config` all work, and chat explains that no model
@@ -96,7 +96,7 @@ Check it: open a new terminal anywhere and run `silvia --version`, then
 | Role | Model | How it is obtained |
 |---|---|---|
 | worker | `LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` | `llama.exe` downloads it from Hugging Face on first start (`-hf`) into `~/.cache/llama` |
-| router (optional) | `LiquidAI/LFM2.5-350M-GGUF:Q8_0` | same, on first `start_router.bat` |
+| router | `LiquidAI/LFM2.5-350M-GGUF:Q8_0` | same, the first time the worker's service loads it |
 | orchestrator | `Ornith-1.5-35B-A3B-APEX-MTP-I-Compact.gguf` | served by PolyStrata from `POLYSTRATA_DATA/models/ornith-APEX-I-COMPACT/`. Downloading and configuring PolyStrata is outside this repository |
 
 The model names SILVIA sends (`MODEL_WORKER`, `MODEL_ROUTER`) must match what
@@ -108,26 +108,34 @@ the server serves. `llama.exe` in router mode needs the exact cached name. See
 Windows, with `llama.exe` and PolyStrata installed at the configured paths:
 
 ```powershell
-silvia models serve --wait          # Ornith on :8080 and the worker on :8081, each in its own window
+silvia models serve --wait          # Ornith on :8080, the worker and the router model on :8081
 silvia status                       # which models are online, and their real context size
 ```
 
 | Command | Starts |
 |---|---|
-| `silvia models serve` (or `silvia serve`) | `scripts/start_polystrata.bat` and `scripts/start_worker.bat` in new console windows |
+| `silvia models serve` (or `silvia serve`) | `scripts/start_polystrata.bat` and `scripts/start_worker.bat` in new console windows. The worker's llama service also serves the router model |
 | `--skip-ornith` / `--skip-worker` | leaves one out |
-| `--with-router` | also `start_router.bat`. **It stops the worker:** the `llama.exe` Windows app runs one service at a time |
-| `--wait [--timeout N]` | polls until the servers answer (default timeout 120 s) |
+| `--skip-router` | don't load the router model; requests use rule-based routing |
+| `--wait [--timeout N]` | polls until the servers answer (default timeout 120 s), then loads the router model (about 2 s). Without `--wait` it loads on the first request |
 
 You can also run the scripts directly: `scripts\start_all_models.bat`,
 `start_worker.bat`, `start_polystrata.bat`, `start_router.bat`. The worker
 script runs:
 
 ```bat
-llama.exe service restart -hf LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M --port 8081 -ngl 35 -c 16384 --host 127.0.0.1
+llama.exe service restart -hf LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M --port 8081 -ngl 35 -c 16384 --models-preset scripts\llama_models.ini --host 127.0.0.1
 ```
 
-If that fails, it falls back to `llama.exe serve` with the same options.
+The installed `llama.exe` rejects model options on `service restart`
+("--service-sock needs router mode"), so in practice the fallback,
+`llama.exe serve` with the same options, starts the service and loads the
+worker. The service runs in router mode: it serves several models on one
+port and picks one by the model name in each request. So it also serves the
+router model, with no second service. `scripts\llama_models.ini` holds each
+model's settings: worker 35 GPU layers and 16,384 tokens, router CPU only and
+4,096 tokens. `start_router.bat` asks the running service to load the router
+model now.
 
 > The batch scripts contain this machine's paths: `llama.exe` under
 > `%LOCALAPPDATA%\Microsoft\WindowsApps` and PolyStrata under
@@ -161,7 +169,7 @@ The settings you are most likely to change:
 |---|---|---|
 | `POLYSTRATA_BASE_URL` | `http://127.0.0.1:8080/v1` | orchestrator endpoint |
 | `LLAMACPP_WORKER_URL` | `http://127.0.0.1:8081/v1` | worker endpoint |
-| `LLAMACPP_ROUTER_URL` | `http://127.0.0.1:8082/v1` | router endpoint |
+| `LLAMACPP_ROUTER_URL` | `LLAMACPP_WORKER_URL` | router endpoint (the worker's service by default) |
 | `MODEL_WORKER` / `MODEL_ORCHESTRATOR` / `MODEL_ROUTER` | see `config.py` | model name sent in requests |
 | `CTX_WORKER` | `16384` | worker context assumed when the server does not report one |
 | `SILVIA_PROFILE` | `full_routing` | execution profile (see [ORCHESTRATION.md](ORCHESTRATION.md#execution-profiles)) |

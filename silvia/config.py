@@ -21,7 +21,11 @@ load_dotenv(ENV_FILE)
 # ── Inference endpoints ────────────────────────────────────────────────────────
 POLYSTRATA_BASE_URL = os.getenv("POLYSTRATA_BASE_URL", "http://127.0.0.1:8080/v1")
 LLAMACPP_WORKER_URL = os.getenv("LLAMACPP_WORKER_URL", "http://127.0.0.1:8081/v1")
-LLAMACPP_ROUTER_URL = os.getenv("LLAMACPP_ROUTER_URL", "http://127.0.0.1:8082/v1")
+# The router model is served by the same llama.exe service as the worker: it
+# runs in router mode, holds up to 4 models at once (--models-max) and picks
+# the model by the name in each request. A separate router service is not
+# possible (llama.exe runs one service at a time; starting one stops the other).
+LLAMACPP_ROUTER_URL = os.getenv("LLAMACPP_ROUTER_URL", LLAMACPP_WORKER_URL)
 
 # ── Model identifiers ──────────────────────────────────────────────────────────
 MODEL_ORCHESTRATOR  = os.getenv("MODEL_ORCHESTRATOR",  "ornith-1.5-35b-a3b-apex-i-compact")

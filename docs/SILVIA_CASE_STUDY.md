@@ -69,7 +69,7 @@ computer. You talk to it in a terminal. It:
 All inference uses local open-weight models:
 - a 35B mixture-of-experts **orchestrator** for hard tasks;
 - an 8B mixture-of-experts **worker** for routine ones;
-- an optional 350M **router** model.
+- a 350M **router** model, served alongside the worker.
 
 A deterministic harness sits between the models and the computer. It decides
 what the model sees, which tools it may use and what happens when something
@@ -256,7 +256,7 @@ flowchart TB
     subgraph SERVERS["Local servers (127.0.0.1)"]
         ORN["PolyStrata :8080<br/>Ornith 1.5 35B-A3B"]
         WRK["llama.cpp :8081<br/>LFM2.5-8B-A1B"]
-        RTR["llama.cpp :8082<br/>LFM2.5-350M (optional)"]
+        RTR["llama.cpp :8081, same service<br/>LFM2.5-350M"]
     end
     subgraph EVAL["Evaluation"]
         BEN["Benchmark<br/>36 tasks"]
@@ -291,13 +291,13 @@ flowchart TB
 
 | Component | Source | Lines | Responsibility | Talks to |
 |---|---|---|---|---|
-| Configuration | `silvia/config.py` | 153 | Every setting, from the environment or `<SILVIA_HOME>/.env` | read at call time by everything |
+| Configuration | `silvia/config.py` | 157 | Every setting, from the environment or `<SILVIA_HOME>/.env` | read at call time by everything |
 | Event bus | `silvia/events.py` | 89 | In-process publish/subscribe; tags events with a `source` (main or a subagent id) | core → TUI |
-| CLI | `silvia/cli/` | 1,829 | argparse commands (including `sessions`, `--continue`, `--resume`), `Conversation`, plain REPL, approval prompts | router, harness, model manager, sessions |
+| CLI | `silvia/cli/` | 1,857 | argparse commands (including `sessions`, `--continue`, `--resume`), `Conversation`, plain REPL, approval prompts | router, harness, model manager, sessions |
 | TUI | `silvia/tui/` | 2,060 | full-screen interactive interface: scrollable transcript, live area, status bar, slash commands, approval menu, session picker, transcript replay | `Conversation`, event bus |
 | Sessions | `silvia/sessions/` | 1,041 | saving conversations as they happen (SQLite), restoring the model context, search, export, redaction, crash recovery | event bus, `Conversation` |
 | Orchestration | `silvia/orchestration/` | 1,094 | the agent loop, subagents, session facts, the task record | models, tools |
-| Routing | `silvia/routing/` | 186 | classify requests: DIRECT, WORKER, ORCHESTRATOR | router model (optional) |
+| Routing | `silvia/routing/` | 186 | classify requests: DIRECT, WORKER, ORCHESTRATOR | router model |
 | Inference | `silvia/inference/` | 822 | the model registry, the manager and the clients; streaming | local HTTP servers |
 | Tools | `silvia/tools/` | 1,577 | registry, execution pipeline, 17 tools | permission engine, OS |
 | Permissions | `silvia/permissions/` | 144 | folder roots, credential files, the dangerous-command block, approvals | tools, front ends |
@@ -508,7 +508,9 @@ flowchart TD
 Source: `routing/router.py`, `cli/session.py` (`route`, `_pick_role`). The
 rules are the tested path. The router-model path is unit-tested with a
 scripted model, but has not been benchmarked with the real LFM2.5-350M
-(§11).
+(§11). In a live spot check (2027-01-01) it agreed with the rules on 11 of
+12 hand-written prompts, in 13–163 ms per call on the CPU
+([ORCHESTRATION.md](ORCHESTRATION.md)).
 
 ### 3.8 Main agent and subagents
 
@@ -679,12 +681,12 @@ or rejects. It is a 🧪 prototype.
 | **Format / quantisation** | GGUF, APEX-I-Compact (+ `mmproj.gguf` vision projector) | GGUF Q4_K_M | GGUF Q8_0 |
 | **File size (measured on disk)** | 16.24 GB (+ 0.84 GB mmproj) | 4.80 GB | 0.35 GB |
 | **Context** | 131,072 (`--max-context`) | 16,384 (`-c`); the real `n_ctx` is read from `/props` | 4,096 |
-| **Placement** | GPU 0 with a PolyStrata expert-profile pack, 15 CPU threads | 35 GPU layers (`-ngl 35`) | CPU (`-ngl 0`) |
-| **Endpoint** | `127.0.0.1:8080` | `127.0.0.1:8081` | `127.0.0.1:8082` |
-| **Launcher** | `scripts/start_polystrata.bat` | `scripts/start_worker.bat` | `scripts/start_router.bat` |
-| **Role** | complex, multi-step and design tasks; escalation target; planner subagent | routine tasks (the default); most subagents | optional request classifier |
+| **Placement** | GPU 0 with a PolyStrata expert-profile pack, 15 CPU threads | 35 GPU layers (`scripts/llama_models.ini`) | CPU (`n-gpu-layers = 0`, same file) |
+| **Endpoint** | `127.0.0.1:8080` | `127.0.0.1:8081` | `127.0.0.1:8081`, the worker's service, by model name |
+| **Launcher** | `scripts/start_polystrata.bat` | `scripts/start_worker.bat` | loaded by the worker's service on first use, by `silvia models serve --wait`, or by `scripts/start_router.bat` |
+| **Role** | complex, multi-step and design tasks; escalation target; planner subagent | routine tasks (the default); most subagents | request classifier |
 | **Tools offered** | 16 (everything usable, including `delegate`) | 15 (no `delegate`) | none |
-| **Status** | ✅ | ✅ | 🔍 off by default; unverified |
+| **Status** | ✅ | ✅ | 🟢 on by default; spot-checked live, not benchmarked |
 
 **Hardware.** RTX 4090 Laptop GPU (16,376 MiB), Intel i9-13900HX
 (24 cores / 32 threads), 64 GB RAM, Windows 11. The orchestrator and the worker
@@ -716,8 +718,13 @@ flowchart LR
   caches them from Hugging Face (`-hf`), reports the real context size, and is
   quick to restart.
 - Quirks SILVIA handles (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
-  - the `llama.exe` Windows app runs **one service at a time**, so starting
-    the router stops the worker (which is why the router is opt-in);
+  - the `llama.exe` Windows app runs **one service at a time**, in router
+    mode, so the router model shares the worker's service (one port, picked
+    by model name) instead of running its own, which would stop the worker;
+  - with a `--models-preset` file, each model gets only its preset settings,
+    so both models are listed in `scripts/llama_models.ini`;
+  - the service's control socket can stop answering, and a stopped service
+    can leave a `service.sock` that Windows won't delete (TROUBLESHOOTING);
   - without `-c` it serves 4 slots of 4,096 tokens;
   - a crashed service can leave a stale `service.sock`.
 
@@ -1513,7 +1520,7 @@ decision → advantages → limitations → future.
 
 ```mermaid
 flowchart LR
-    U["Unit tests<br/>270 · no models · ~20 s"] --> I["Integration tests<br/>scripted models, pipe-driven TUI,<br/>HTTP mock transport"]
+    U["Unit tests<br/>273 · no models · ~20 s"] --> I["Integration tests<br/>scripted models, pipe-driven TUI,<br/>HTTP mock transport"]
     I --> L["Live checks<br/>status, doctor, run --json,<br/>headless TUI turn"]
     L --> B["Benchmark<br/>36 tasks × real models,<br/>temperature 0, repeats"]
     B --> C["Comparison<br/>frozen snapshots, same tree,<br/>per-task traces"]
@@ -1532,14 +1539,14 @@ flowchart LR
 | `test_sessions.py` | 29 | store (schema version, damaged file, prefixes, search, rename, delete, ownership, two processes writing), redaction, incremental recording, restart and resume answering from the restored context, no re-execution, no restored approvals, separate histories, crash and Ctrl+C interruptions, failed turns, `/compact` and `/clear`, token budget, export, the `sessions` CLI, the TUI resume, picker, interrupted-request offer and `/new` `/rename` `/export` `/sessions` |
 | `test_tui.py` | 46 | event bus, stream assembly, harness events, LiveState, slash commands, approvals, plain fallback, the app through a pipe, the full-screen transcript (follow, scroll, resize, wheel), alternate screen and terminal restoration |
 | `test_cli_regressions.py` | 35 | regressions found in manual testing: approvals, unrequested files, prompt leaks |
-| `test_cli_commands.py` | 24 | CLI commands |
+| `test_cli_commands.py` | 27 | CLI commands, including `models serve` with the router |
 | `test_skills.py` | 23 | parsing, search, persistent install, name safety, `--force`, exit codes |
 | `test_routing.py` | 16 | rules, profiles, the router-model path with a scripted model, profile validation, meta-harness proposals |
 | `test_tools.py` | 16 | tools and argument repair |
 | `test_inference.py` | 15 | messages, registry, model manager, availability |
 | `test_agent_manager.py` | 12 | lifecycle, limits, session facts in subagent prompts |
 | `test_permissions.py` | 11 | roots, credential files, the dangerous-command block |
-| **Total** | **270** | all pass (2027-01-01) |
+| **Total** | **273** | all pass (2027-01-01) |
 
 The separate CMD-CTR backend has 377 tests, which also all pass.
 
@@ -1666,7 +1673,7 @@ baseline's 60 is not.
 | | `Harness.verify()` second-pass verification | 📋 (defined, not called) |
 | **Routing** | Rules, DIRECT local replies, `--model` / `/model` | ✅ |
 | | Execution profiles (3), validated | 🟢 |
-| | Router-model routing (LFM2.5-350M) | 🟢 unit-tested; not benchmarked |
+| | Router-model routing (LFM2.5-350M) | 🟢 on by default; unit-tested; live spot check; not benchmarked |
 | **Inference** | llama.cpp and PolyStrata clients, health, real context | ✅ |
 | | Model launchers (`silvia models serve`) | 🟡 Windows-only, machine-specific paths |
 | **Subagents** | 8 profiles, allowlists, budgets, timeouts, structured results | ✅ |
@@ -1836,7 +1843,7 @@ silvia                          # interactive interface
 ### 13.3 Reproduce the results
 
 ```powershell
-.venv\Scripts\python -m pytest silvia/tests -q           # 270 tests, no models needed
+.venv\Scripts\python -m pytest silvia/tests -q           # 273 tests, no models needed
 $env:SILVIA_TEMPERATURE = "0"
 silvia --model worker benchmark run --repeat 2 --label repro
 silvia benchmark compare repro <another-label>
@@ -1890,7 +1897,8 @@ SILVIA section of `.env.example`. The full variable table is in
 | 2027-01-01 | `9151330` | Documentation checkpoint; backend docs moved to `docs/backend/` |
 | 2027-01-01 | `4627ae5`, `1663bde` | Phase 1 fixes; this case study |
 | 2027-01-01 | `1ac5a22` | Full-screen TUI |
-| 2027-01-01 | this commit | Persistent sessions (`silvia/sessions`) |
+| 2027-01-01 | `f4f5247` | Persistent sessions (`silvia/sessions`) |
+| 2027-01-01 | this commit | Router model served by the worker's llama service, on by default |
 
 ---
 
@@ -1909,7 +1917,7 @@ SILVIA section of `.env.example`. The full variable table is in
 - evaluation: `silvia/benchmark/runner.py`, `silvia/benchmark/tasks/task_suite.py`, `silvia/meta_harness/experiment.py`
 - the interface: `silvia/tui/{app,state,render,commands}.py`, `silvia/events.py`, `silvia/cli/main.py`
 - configuration: `silvia/config.py`, `.env.example`, `pyproject.toml`
-- launchers: `scripts/start_{polystrata,worker,router}.bat`, `scripts/install_silvia_command.{ps1,sh}`
+- launchers: `scripts/start_{polystrata,worker,router}.bat`, `scripts/llama_models.ini` (per-model settings), `scripts/install_silvia_command.{ps1,sh}`
 
 **Records in this repository:**
 - [OPENCODE_HARNESS_COMPARISON.md](../OPENCODE_HARNESS_COMPARISON.md): the December 2026 hardening, with methods and results;

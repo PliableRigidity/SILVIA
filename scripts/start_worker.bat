@@ -6,6 +6,10 @@ set HF_REPO=LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M
 set PORT=8081
 set GPU_LAYERS=35
 set CTX=16384
+:: Per-model settings: the worker (35 GPU layers, 16,384 context) and the
+:: router model (CPU, 4,096 context), both served by this service. With a
+:: preset the service uses these, not -ngl / -c; see llama_models.ini.
+set PRESET=%~dp0llama_models.ini
 
 echo Starting LFM2.5-8B-A1B worker on port %PORT%...
 echo Model will be downloaded from HuggingFace on first run if not cached.
@@ -29,6 +33,7 @@ echo Launching service on port %PORT%...
   --port %PORT% ^
   -ngl %GPU_LAYERS% ^
   -c %CTX% ^
+  --models-preset "%PRESET%" ^
   --host 127.0.0.1
 
 if errorlevel 1 (
@@ -39,6 +44,7 @@ if errorlevel 1 (
     --port %PORT% ^
     -ngl %GPU_LAYERS% ^
     -c %CTX% ^
+    --models-preset "%PRESET%" ^
     --host 127.0.0.1
 )
 

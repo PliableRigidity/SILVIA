@@ -4,9 +4,8 @@ echo.
 echo  SILVIA Model Launcher
 echo  =====================
 echo.
-echo  NOTE: llama.exe (Windows App) supports only ONE active llama service.
-echo  The worker (port 8081) and router (port 8082) cannot both run at once.
-echo  The router is optional — SILVIA uses rule-based routing without it.
+echo  The worker's llama service (port 8081) also serves the LFM2.5-350M
+echo  router model; it is loaded on the first request.
 echo.
 echo  Starting:
 echo    [1/2] Ornith 1.5 35B  (PolyStrata, port 8080)
@@ -28,7 +27,7 @@ echo.
 echo  Wait ~15-30s for models to load, then run:
 echo     python -m silvia doctor
 echo.
-echo  To also start the optional router (stops worker first):
+echo  To load the router model now instead of on first use:
 echo     scripts\start_router.bat
 echo.
 pause

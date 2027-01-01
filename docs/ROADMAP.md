@@ -32,7 +32,7 @@ flowchart LR
 | Escalation worker → orchestrator | ✅ | |
 | Context budgeting from the server's real `n_ctx` | ✅ | |
 | Rule-based routing, DIRECT local answers, `--model` / `/model` | ✅ | |
-| Router-model routing (LFM2.5-350M) | 🔍 | off by default; profile and DIRECT handling unit-tested, real model not benchmarked |
+| Router-model routing (LFM2.5-350M) | 🟡 | on by default, served by the worker's llama service; profile and DIRECT handling unit-tested; live spot check 11 of 12 agree with the rules; not benchmarked |
 | Execution profiles (`full_routing`, `worker_only`, `orchestrator_only`), validated | ✅ | the two no-op profiles were removed |
 | Inference clients: llama.cpp and PolyStrata, streaming with tools | ✅ | identical results streamed and not |
 | 17 tools with name/argument repair, schema validation, output truncation | ✅ | `web_search` 🔍 (no SearXNG here) |

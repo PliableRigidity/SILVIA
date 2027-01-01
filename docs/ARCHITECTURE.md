@@ -28,7 +28,7 @@ flowchart LR
     H --> MM[Model manager]
     MM -->|HTTP /v1| W["Worker<br/>LFM2.5-8B-A1B<br/>llama.cpp :8081"]
     MM -->|HTTP /v1| O["Orchestrator<br/>Ornith 1.5 35B-A3B<br/>PolyStrata :8080"]
-    MM -.->|optional| RT["Router model<br/>LFM2.5-350M :8082"]
+    MM -->|HTTP /v1| RT["Router model<br/>LFM2.5-350M<br/>same llama.cpp service :8081"]
     H --> PE[Permission engine]
     PE --> TR[Tool registry<br/>17 tools]
     TR --> SK[Skill registry]
@@ -44,7 +44,7 @@ flowchart LR
 |---|---|---|---|
 | Front ends | `silvia/cli/`, `silvia/tui/` | Argument parsing, the plain REPL, the interactive TUI, one-shot `run` | Working |
 | Conversation | `silvia/cli/session.py` (`Conversation`) | Routing a message, local replies, history, compaction | Working |
-| Routing | `silvia/routing/router.py` | Classify a request: DIRECT, WORKER, ORCHESTRATOR | Working (rules); Unverified (router model) |
+| Routing | `silvia/routing/router.py` | Classify a request: DIRECT, WORKER, ORCHESTRATOR | Working (rules); working, spot-checked, not benchmarked (router model) |
 | Harness | `silvia/orchestration/harness.py` | The agent loop: model calls, tool execution, retries, escalation, context budget | Working |
 | Tasks | `silvia/orchestration/task.py` | Task state, tool-call records, subagent configuration | Working |
 | Subagents | `silvia/orchestration/agent_manager.py` | Profiles, spawn, run, limits, results | Working |
@@ -144,7 +144,7 @@ Three model roles are defined in `inference/model_registry.py`. See
 |---|---|---|---|---|
 | orchestrator | Ornith 1.5 35B-A3B (APEX-I-COMPACT GGUF) | PolyStrata | 8080 | 131,072 |
 | worker | LFM2.5-8B-A1B Q4_K_M | llama.cpp (`llama.exe`) | 8081 | 16,384 (`CTX_WORKER`) |
-| router | LFM2.5-350M Q8_0 | llama.cpp | 8082 | 4,096; optional, off by default |
+| router | LFM2.5-350M Q8_0 | llama.cpp, the worker's service (chosen by model name) | 8081 | 4,096; CPU only |
 
 Both clients speak the OpenAI chat-completions API (`/v1/chat/completions`)
 and share one interface (`InferenceClient`: `chat`, `stream_chat`,

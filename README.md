@@ -24,7 +24,7 @@ the cloud.
 SILVIA 4.0.0.dev0  ~\Documents\GitHub\CMD-CTR  · profile full_routing
   orchestrator  ●  Ornith 1.5 35B-A3B (APEX-I-COMPACT)  PolyStrata 127.0.0.1:8080  ctx 131.1k
   worker        ●  LFM2.5-8B-A1B (Q4_K_M)               llama.cpp 127.0.0.1:8081   ctx 16.4k
-  router        ○  LFM2.5-350M (Q8_0)                   llama.cpp 127.0.0.1:8082   offline
+  router        ●  LFM2.5-350M (Q8_0)                   llama.cpp 127.0.0.1:8081   ctx 4.1k
 ```
 
 ### Quick start
@@ -39,14 +39,15 @@ silvia                            # interactive interface
 silvia run "what GPU do I have?"  # one task, then exit
 ```
 
-Full instructions, including Linux and WSL: [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
+All the commands on one page: [COMMANDS.md](COMMANDS.md). Full instructions,
+including Linux and WSL: [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
 
 ### Status at the 2027-01-01 checkpoint
 
 | Area | Status |
 |---|---|
 | Agent loop, error handling, escalation, context budgeting | ✅ working |
-| Rule-based routing, local answers, execution profiles, tier override and fallback | ✅ working (router model: unverified) |
+| Rule-based routing, local answers, execution profiles, tier override and fallback | ✅ working (router model: on by default, spot-checked, not benchmarked) |
 | llama.cpp and PolyStrata clients, streaming with tools | ✅ working |
 | 17 tools, permission engine, approvals | ✅ working |
 | 8 subagent profiles via `delegate` | ✅ working (sequential, not parallel) |
@@ -57,7 +58,7 @@ Full instructions, including Linux and WSL: [docs/GETTING_STARTED.md](docs/GETTI
 | Meta-harness | 🟡 prototype: promotion doesn't persist |
 | Persistent memory, skill learning, model adaptation, standalone install | 📋 planned ([ROADMAP.md](docs/ROADMAP.md)) |
 
-Tests: 270 SILVIA tests and 377 backend tests pass.
+Tests: 273 SILVIA tests and 377 backend tests pass.
 
 ### Documentation
 
@@ -68,6 +69,7 @@ roadmap. The pages below are the reference.
 
 | Page | Covers |
 |---|---|
+| [COMMANDS.md](COMMANDS.md) | every command to install, start and use SILVIA, on one page |
 | [SILVIA_CASE_STUDY.md](docs/SILVIA_CASE_STUDY.md) | engineering case study: motivation, evolution, architecture diagrams, decisions, results, status, roadmap |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | system overview, request lifecycle, components, data flow, design decisions |
 | [GETTING_STARTED.md](docs/GETTING_STARTED.md) | requirements, install, `silvia` command, models, servers, configuration, platforms |

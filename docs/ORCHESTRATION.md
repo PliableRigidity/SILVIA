@@ -22,7 +22,7 @@ Change the strategy with `/route` in the TUI.
 | Strategy | Behaviour | Status |
 |---|---|---|
 | `rules` | deterministic regular expressions only | Working, tested (5 routing benchmark tasks, `test_routing.py`) |
-| `auto` (default) | the LFM2.5-350M router model when it is online, otherwise the rules | Rules path working; **router-model path unverified** (it is off by default and was not benchmarked) |
+| `auto` (default) | the LFM2.5-350M router model when it is online, otherwise the rules | Rules path working and tested. Router-model path working, spot-checked live (below); not benchmarked |
 
 The rules, in order:
 1. **DIRECT** patterns: greeting-only messages, small talk, time/date,
@@ -42,8 +42,17 @@ UNCERTAIN); trailing punctuation is ignored. The rules decide instead when:
 A DIRECT answer is accepted only when the rules also call the message DIRECT,
 because DIRECT means a canned local reply: if the model calls "read main.py"
 DIRECT, the request goes to the worker instead. These behaviours are
-unit-tested with a scripted router; the real LFM2.5-350M path has still not
-been benchmarked.
+unit-tested with a scripted router.
+
+The real LFM2.5-350M has not been benchmarked. A live spot check on
+2027-01-01, on 12 hand-written prompts:
+- it agreed with the rules on 11;
+- on the twelfth, "why does my worker keep running out of context on long
+  sessions? investigate and propose fixes", it chose ORCHESTRATOR where the
+  rules chose WORKER;
+- it called "design a plan to migrate the session store to a client-server
+  database, with risks and milestones" WORKER, as the rules did;
+- each call took 13–163 ms on the CPU; the first was slowest.
 
 ### Choosing the tier
 

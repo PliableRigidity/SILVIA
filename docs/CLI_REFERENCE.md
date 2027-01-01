@@ -35,7 +35,7 @@ Example: `silvia --model orchestrator run "summarise the README"`.
 | `silvia doctor` | health check: models, tools per category, skills, configuration, next steps | Working |
 | `silvia models list` | configured models: role, name, backend, endpoint | Working |
 | `silvia models status` | which models are online | Working |
-| `silvia models serve [--wait] [--timeout N] [--skip-ornith] [--skip-worker] [--with-router]` | launch the inference servers (Windows `.bat` scripts, new console windows). `silvia serve` is an alias | Working on Windows; prints instructions elsewhere |
+| `silvia models serve [--wait] [--timeout N] [--skip-ornith] [--skip-worker] [--skip-router]` | launch the inference servers (Windows `.bat` scripts, new console windows). The router model is served by the worker's llama service; `--wait` also loads it. `--skip-router` leaves it out (rule-based routing). `silvia serve` is an alias; the old `--with-router` is accepted and does nothing | Working on Windows; prints instructions elsewhere |
 | `silvia agents list` | subagent profiles: tier, tool budget, exact tools | Working |
 | `silvia agents run <profile> "task"` | run one subagent and print its `<subagent-result>` report | Working |
 | `silvia tools list [--category C]` | registered tools by category | Working |
@@ -301,7 +301,7 @@ SILVIA reads them from the environment, then from `<SILVIA_HOME>/.env`.
 | `MAX_DELEGATION_DEPTH` | `3` | nesting limit for subagents |
 | `POLYSTRATA_BASE_URL` | `http://127.0.0.1:8080/v1` | orchestrator endpoint |
 | `LLAMACPP_WORKER_URL` | `http://127.0.0.1:8081/v1` | worker endpoint |
-| `LLAMACPP_ROUTER_URL` | `http://127.0.0.1:8082/v1` | router endpoint |
+| `LLAMACPP_ROUTER_URL` | `LLAMACPP_WORKER_URL` (`http://127.0.0.1:8081/v1`) | router endpoint; by default the worker's llama service, which serves both models |
 | `MODEL_ORCHESTRATOR` | `ornith-1.5-35b-a3b-apex-i-compact` | model name sent to PolyStrata |
 | `MODEL_WORKER` | `LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` | model name sent to the worker server |
 | `MODEL_ROUTER` | `LiquidAI/LFM2.5-350M-GGUF:Q8_0` | model name sent to the router server |

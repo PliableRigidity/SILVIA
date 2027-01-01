@@ -17,7 +17,7 @@ CMD-CTR/
 │   ├── cli/                    main.py (argparse commands), session.py (Conversation, plain chat), display.py
 │   ├── tui/                    app.py (full-screen prompt_toolkit app), transcript.py (scrollable conversation), state.py (LiveState), render.py (Rich), commands.py (slash commands)
 │   ├── orchestration/          harness.py (agent loop), agent_manager.py (subagents), context.py (session facts), task.py
-│   ├── routing/                router.py (rules + optional router model)
+│   ├── routing/                router.py (rules + the LFM2.5-350M router model)
 │   ├── inference/              base.py (types, streaming), llamacpp.py, polystrata.py, model_registry.py, model_manager.py
 │   ├── tools/                  registry.py + fs.py, process.py, system.py, research.py, coordination.py
 │   ├── permissions/            engine.py
@@ -25,7 +25,7 @@ CMD-CTR/
 │   ├── benchmark/              runner.py, tasks/task_suite.py, fixtures/, diagnose_gpu.py
 │   ├── meta_harness/           experiment.py
 │   ├── sessions/               store.py (SQLite), recorder.py, history.py, restore.py, export.py, redact.py
-│   └── tests/                  pytest suite (270 tests)
+│   └── tests/                  pytest suite (273 tests)
 ├── scripts/                    model launchers (.bat), install_silvia_command.ps1/.sh
 ├── docs/                       this documentation; docs/backend/ = the older CMD-CTR backend docs
 ├── pyproject.toml              packaging for silvia/ only
@@ -52,7 +52,7 @@ The editable install means edits apply immediately, with no reinstall
 ## Tests
 
 ```powershell
-.venv\Scripts\python -m pytest silvia/tests -q          # SILVIA: 270 tests, ~15 s, no models needed
+.venv\Scripts\python -m pytest silvia/tests -q          # SILVIA: 273 tests, ~15 s, no models needed
 python -m pytest backend/tests -q                        # CMD-CTR backend: 377 tests (system Python: needs FastAPI, not in .venv)
 ```
 

@@ -13,15 +13,15 @@ Defined in `silvia/inference/model_registry.py` (`build_default_registry`):
 |---|---|---|---|---|---|---|
 | `orchestrator` | Ornith 1.5 35B-A3B (APEX-I-COMPACT) | PolyStrata | `http://127.0.0.1:8080/v1` | 131,072 | yes | Working |
 | `worker` | LFM2.5-8B-A1B (Q4_K_M) | llama.cpp | `http://127.0.0.1:8081/v1` | `CTX_WORKER` (16,384) or the server's real `n_ctx` | yes | Working |
-| `router` | LFM2.5-350M (Q8_0) | llama.cpp | `http://127.0.0.1:8082/v1` | `CTX_ROUTER` (4,096) | no | Unverified, off by default |
+| `router` | LFM2.5-350M (Q8_0) | llama.cpp, the worker's service | `http://127.0.0.1:8081/v1` (`LLAMACPP_ROUTER_URL` = `LLAMACPP_WORKER_URL`) | `CTX_ROUTER` (4,096) | no | Working; spot-checked, not benchmarked |
 
 - **Worker:** most requests, file and command tasks. Fast. It is sensitive to
   prompt length and layout, and is not offered `delegate`.
 - **Orchestrator:** complex or long requests, escalations, fallback when the
   worker is offline, and the only tier that delegates to subagents. Slower.
-- **Router:** optional request classifier (see
-  [ORCHESTRATION.md](ORCHESTRATION.md)). With it offline, the deterministic
-  rules route, which is the tested configuration.
+- **Router:** request classifier, served by the worker's llama service (see
+  [ORCHESTRATION.md](ORCHESTRATION.md)). With it offline, or with
+  `/route rules`, the deterministic rules route.
 
 `InferenceBackend` has two values, `polystrata` and `llamacpp`. Ollama is
 used only by the separate CMD-CTR backend.
@@ -80,7 +80,7 @@ The harness sizes each request from this context:
 
 | Setting | Default | Notes |
 |---|---|---|
-| `POLYSTRATA_BASE_URL`, `LLAMACPP_WORKER_URL`, `LLAMACPP_ROUTER_URL` | ports 8080 / 8081 / 8082 on 127.0.0.1 | point at another host (for example from WSL) |
+| `POLYSTRATA_BASE_URL`, `LLAMACPP_WORKER_URL`, `LLAMACPP_ROUTER_URL` | ports 8080 / 8081 / 8081 on 127.0.0.1 | point at another host (for example from WSL) |
 | `MODEL_ORCHESTRATOR`, `MODEL_WORKER`, `MODEL_ROUTER` | see table above | must match the served model name |
 | `CTX_WORKER`, `CTX_ROUTER` | 16384, 4096 | fallback when the server doesn't report `n_ctx` |
 | `SILVIA_TEMPERATURE` | 0.6 | after a cut-off or malformed tool call the next sample uses at least 0.7, to break repetition loops |
@@ -96,8 +96,8 @@ orchestrator is also fixed in the registry.
 
 `scripts/start_worker.bat`:
 1. stops any running `llama.exe` service;
-2. deletes a stale `%APPDATA%\llama.cpp\service.sock` if one exists (it blocks
-   binding);
+2. tries to delete a stale `%APPDATA%\llama.cpp\service.sock` (it blocks
+   binding; see [TROUBLESHOOTING.md](TROUBLESHOOTING.md) when it can't);
 3. runs:
 
 ```bat
@@ -107,9 +107,21 @@ llama.exe service restart -hf LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M --port 8081 -ng
 and falls back to `llama.exe serve` with the same arguments. The model is
 downloaded from Hugging Face into `~/.cache/llama` on first run.
 
-The `llama.exe` Windows app runs **one service at a time**, so the worker
-(8081) and the router (8082) cannot run together. `start_router.bat` warns
-about this, and so does `silvia models serve --with-router`.
+The `llama.exe` Windows app runs **one service at a time**, in router mode:
+one port, several models, chosen by the `model` name in each request (up to
+4 loaded at once, `--models-max`). So the router model is served by the
+worker's service on 8081, not by a second service (starting one stops the
+other). `scripts/llama_models.ini` (`--models-preset`) gives each model its
+settings. Once a preset file is given, the service starts each model with its
+preset section only, not with `-ngl` / `-c`, so the worker is listed there too:
+
+| Model | Preset | Measured (2027-01-01) |
+|---|---|---|
+| LFM2.5-8B-A1B (worker) | `n-gpu-layers = 35`, `ctx-size = 16384` | 4 slots × 16,384 |
+| LFM2.5-350M (router) | `n-gpu-layers = 0`, `ctx-size = 4096` | 4 slots × 4,096, on the CPU. With llama.cpp's defaults it took about 1.6 GB of VRAM and 4 × 128,000 tokens |
+
+`silvia models serve --wait` loads the router model after the worker is up
+(one 1-token request, about 2 s). Otherwise the first routed request loads it.
 
 On Linux, any llama.cpp `llama-server` with the same model, port and `-c`
 works.

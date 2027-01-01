@@ -8,7 +8,7 @@ Usage:
   silvia status                        Models online, workspace and paths at a glance
   silvia doctor                        Full health check
   silvia models list|status            Configured models / which are online
-  silvia models serve [--wait]         Start the inference servers (Ornith, worker)
+  silvia models serve [--wait]         Start the inference servers (Ornith, worker + router)
   silvia agents list                   Subagent profiles and their tools
   silvia agents run <profile> "task"   Run one subagent and print its report
   silvia tools list [--category C]     Available tools
@@ -51,10 +51,11 @@ def _serve_args(serve_p: argparse.ArgumentParser) -> None:
         "--skip-worker", action="store_true", help="Skip LFM2.5-8B worker (port 8081)",
     )
     serve_p.add_argument(
-        "--with-router", action="store_true",
-        help="Also start LFM2.5-350M router (port 8082). WARNING: stops the worker first "
-             "- llama.exe can only run one llama service at a time.",
+        "--skip-router", action="store_true",
+        help="Don't load the LFM2.5-350M router model (requests then use rule-based routing)",
     )
+    # Kept so old command lines still work: the router is now loaded by default.
+    serve_p.add_argument("--with-router", action="store_true", help=argparse.SUPPRESS)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -110,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     models_sub.add_parser("list", help="List configured models")
     models_sub.add_parser("status", help="Check model availability")
     _serve_args(models_sub.add_parser(
-        "serve", help="Start inference servers (Ornith + worker; router opt-in)"))
+        "serve", help="Start inference servers (Ornith + worker, which also serves the router model)"))
 
     _serve_args(subs.add_parser("serve", help="Alias of 'models serve'"))
 
@@ -732,28 +733,35 @@ async def _cmd_serve(args) -> None:
         d.info("LLAMACPP_WORKER_URL / POLYSTRATA_BASE_URL. Then: silvia status")
         return
 
-    with_router = getattr(args, "with_router", False)
-
-    # llama.exe (Windows App) supports only ONE active service at a time.
-    # Worker and router share that slot — router is opt-in only.
-    if with_router and not getattr(args, "skip_worker", False):
-        d.warn("--with-router will stop the worker service. Only the router will be active.")
+    import silvia.config as cfg
+    # llama.exe (the Windows app) runs one service at a time, in router mode:
+    # the worker's service also serves the LFM2.5-350M router model, loaded
+    # next to the worker (no second service, no port 8082).
+    skip_worker = getattr(args, "skip_worker", False)
+    shared = cfg.LLAMACPP_ROUTER_URL.rstrip("/") == cfg.LLAMACPP_WORKER_URL.rstrip("/")
+    with_router = not getattr(args, "skip_router", False) and not (skip_worker and shared)
+    if getattr(args, "with_router", False):
+        d.info("--with-router is no longer needed: the router is loaded by default.")
 
     servers = []
     if not getattr(args, "skip_ornith", False):
         servers.append(("Ornith 1.5 35B  (PolyStrata)", "start_polystrata.bat", 8080))
-    if not getattr(args, "skip_worker", False):
+    if not skip_worker:
         servers.append(("LFM2.5-8B       (worker)    ", "start_worker.bat",     8081))
-    if with_router:
-        servers.append(("LFM2.5-350M     (router CPU)", "start_router.bat",     8082))
 
-    if not servers:
+    if not servers and not with_router:
         d.warn("All servers skipped — nothing to start.")
         return
 
     d.section("Starting SILVIA Model Servers")
-    if not with_router:
-        d.info("Router skipped (rule-based routing active). Pass --with-router to enable it.")
+    if with_router and shared:
+        d.info("Router LFM2.5-350M: served by the worker's llama service (port 8081), "
+               "loaded next to the worker.")
+    elif with_router:
+        d.info(f"Router LFM2.5-350M: at {cfg.LLAMACPP_ROUTER_URL} (LLAMACPP_ROUTER_URL); "
+               "start that server yourself.")
+    elif getattr(args, "skip_router", False):
+        d.info("Router skipped: requests use rule-based routing.")
 
     procs = []
     for label, bat, port in servers:
@@ -771,13 +779,16 @@ async def _cmd_serve(args) -> None:
         except Exception as e:
             d.error(f"Failed to launch {bat}: {e}")
 
-    if not procs:
+    if not procs and not with_router:
         return
 
     print()
-    d.info(f"{len(procs)} server window(s) opened.")
+    if procs:
+        d.info(f"{len(procs)} server window(s) opened.")
 
     if not getattr(args, "wait", False):
+        if with_router:
+            d.info("The router model loads on the first request (about 2 s), or now with --wait.")
         d.info("Run 'silvia doctor' to check when they're ready.")
         d.info("(Pass --wait to poll automatically.)")
         return
@@ -816,6 +827,8 @@ async def _cmd_serve(args) -> None:
 
         if not waiting:
             print()
+            if with_router:
+                await _load_router(mm, d)
             d.info("All servers online.")
             return
 
@@ -825,6 +838,21 @@ async def _cmd_serve(args) -> None:
     still_down = [r.value for r in target_roles if not availability.get(r, False)]
     d.warn(f"Timed out after {timeout}s. Still offline: {', '.join(still_down)}")
     d.info("Servers may still be loading (first run downloads models). Check the windows.")
+
+
+async def _load_router(mm, d) -> bool:
+    """Load the router model now (one tiny request), so the first chat
+    message doesn't wait for it. Returns whether it answered."""
+    from silvia.inference.base import ChatMessage
+    from silvia.inference.model_registry import ModelRole
+    try:
+        await mm.client(ModelRole.ROUTER).chat([ChatMessage.user("Reply OK.")],
+                                              temperature=0.0, max_tokens=1)
+        d.status("OK router model loaded")
+        return True
+    except Exception as e:
+        d.warn(f"Router model did not load: {e}. Requests use rule-based routing.")
+        return False
 
 
 async def _cmd_doctor() -> None:
