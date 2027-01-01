@@ -32,25 +32,27 @@ flowchart LR
 | Escalation worker → orchestrator | ✅ | |
 | Context budgeting from the server's real `n_ctx` | ✅ | |
 | Rule-based routing, DIRECT local answers, `--model` / `/model` | ✅ | |
-| Router-model routing (LFM2.5-350M) | 🔍 | off by default; gaps listed in [ORCHESTRATION.md](ORCHESTRATION.md) |
-| Execution profiles | 🟡 | `worker_only`, `orchestrator_only` work; `worker_first`, `orchestrator_with_worker` are no-ops |
+| Router-model routing (LFM2.5-350M) | 🔍 | off by default; profile and DIRECT handling unit-tested, real model not benchmarked |
+| Execution profiles (`full_routing`, `worker_only`, `orchestrator_only`), validated | ✅ | the two no-op profiles were removed |
 | Inference clients: llama.cpp and PolyStrata, streaming with tools | ✅ | identical results streamed and not |
 | 17 tools with name/argument repair, schema validation, output truncation | ✅ | `web_search` 🔍 (no SearXNG here) |
 | Permission engine: roots, credential files, dangerous-command block, approvals | ✅ | limitations in [SECURITY.md](SECURITY.md) |
-| Subagents: 8 profiles, allowlists, budgets, timeouts, result blocks | ✅ | sequential only |
+| Subagents: 8 profiles, allowlists, budgets, timeouts, result blocks, session facts | ✅ | sequential only |
 | CLI: chat, run, status, doctor, models, agents, tools, skills, benchmark, config | ✅ | |
 | Interactive TUI (streaming, tool/subagent activity, status bar, slash commands, approvals) | ✅ | Windows console and WSL pty tested; Windows Terminal and SSH 🔍 |
 | Plain-chat fallback, `python -m silvia`, a system-wide `silvia` command | ✅ | |
 | Event bus decoupling the UI | ✅ | |
-| Benchmark: 36 tasks, behavioural grading, metrics, compare | ✅ | worker 72/72 (Dec 31), 32/36 single run at this checkpoint (variance) |
+| Benchmark: 36 tasks, behavioural grading, metrics, compare | ✅ | worker 70/72 (Dec 31), 32/36 single run at this checkpoint (variance) |
 | Documentation checkpoint | ✅ | this docs set |
 
-**To close Phase 1:**
-- fix the local-path `skills import`;
-- remove or implement the no-op execution profiles;
-- remove the unused settings;
-- give subagents the session facts;
-- test the TUI in Windows Terminal, over SSH and on Linux with `.venv-linux`.
+**Closing Phase 1:**
+- ✅ fix the local-path `skills import`;
+- ✅ remove the no-op execution profiles, and validate the profile;
+- ✅ remove the unused settings and dead approval code;
+- ✅ give subagents the session facts;
+- 📋 test the TUI in Windows Terminal, over SSH and on Linux with
+  `.venv-linux`. This needs a manual session, and for Linux a package install
+  into a new venv.
 
 ## Phase 2: Universal skill adapter and interoperability
 
@@ -59,7 +61,7 @@ flowchart LR
 | `SKILL.md` format (front matter, required tools, tool-name mapping) | ✅ |
 | Built-in and user skill folders, `find_skill` / `load_skill`, prompt listing | ✅ |
 | Import from git | 🔍 |
-| Import from a local path (persistent) | 🟡 (bug: in-memory only) |
+| Import from a local folder or file (persistent, name-checked, `--force` to replace) | ✅ |
 | Adapters for other agents' skill and command formats (for example Claude Code and OpenCode skills/commands, Cursor rules), mapping their tool names to SILVIA's | 📋 |
 | Skill enable/disable, versions, updates, provenance | 📋 |
 | MCP (Model Context Protocol) client: use external tool servers through the same registry and permission path | 📋 |
@@ -70,7 +72,7 @@ flowchart LR
 | Item | Status |
 |---|---|
 | Experiment loop: baseline → proposal → candidate → accept/reject, history | 🟡 prototype |
-| Proposals by model or heuristic | 🟡 (heuristic is a no-op) |
+| Proposals by model or heuristic (execution profile only, validated) | 🟡 |
 | Persistent promotion with backup; real rollback | 📋 |
 | Candidates covering prompts and tool descriptions, evaluated in isolated snapshots or worktrees | 📋 |
 | Repeats, variance and significance over the full suite; budgets | 📋 |

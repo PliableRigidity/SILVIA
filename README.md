@@ -46,22 +46,28 @@ Full instructions, including Linux and WSL: [docs/GETTING_STARTED.md](docs/GETTI
 | Area | Status |
 |---|---|
 | Agent loop, error handling, escalation, context budgeting | ✅ working |
-| Rule-based routing, local answers, tier override and fallback | ✅ working (router model: unverified) |
+| Rule-based routing, local answers, execution profiles, tier override and fallback | ✅ working (router model: unverified) |
 | llama.cpp and PolyStrata clients, streaming with tools | ✅ working |
 | 17 tools, permission engine, approvals | ✅ working |
 | 8 subagent profiles via `delegate` | ✅ working (sequential, not parallel) |
 | CLI and interactive TUI, plain fallback, system-wide command | ✅ working (Windows console and WSL tested) |
-| Skills (`SKILL.md`) | 🟡 partial: importing from a local path doesn't persist |
-| Benchmark (36 tasks) | ✅ working: worker 72/72 on Dec 31, 32/36 in this checkpoint's single run (variance; see [BENCHMARKING.md](docs/BENCHMARKING.md)) |
+| Skills (`SKILL.md`): list, find, load, import from a folder, file or git | ✅ working (git import: unverified) |
+| Benchmark (36 tasks) | ✅ working: worker 70/72 on Dec 31 (60/72 before the harness work), 32/36 in this checkpoint's single run (variance; see [BENCHMARKING.md](docs/BENCHMARKING.md)) |
 | Meta-harness | 🟡 prototype: promotion doesn't persist |
 | Persistent memory, skill learning, model adaptation, standalone install | 📋 planned ([ROADMAP.md](docs/ROADMAP.md)) |
 
-Tests: 215 SILVIA tests and 377 backend tests pass.
+Tests: 235 SILVIA tests and 377 backend tests pass.
 
 ### Documentation
 
+**Start with the [engineering case study](docs/SILVIA_CASE_STUDY.md).** It
+covers what SILVIA is, how it evolved from MAGI and CMD-CTR, its architecture
+in diagrams, the models, the measured results, a status matrix and the
+roadmap. The pages below are the reference.
+
 | Page | Covers |
 |---|---|
+| [SILVIA_CASE_STUDY.md](docs/SILVIA_CASE_STUDY.md) | engineering case study: motivation, evolution, architecture diagrams, decisions, results, status, roadmap |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | system overview, request lifecycle, components, data flow, design decisions |
 | [GETTING_STARTED.md](docs/GETTING_STARTED.md) | requirements, install, `silvia` command, models, servers, configuration, platforms |
 | [CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | every command, option, TUI key, slash command, exit code and environment variable |

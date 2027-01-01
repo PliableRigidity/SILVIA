@@ -85,7 +85,7 @@ left behind: check `git status` afterwards.
 
 | When | Setup | Result |
 |---|---|---|
-| 2026-12-30/31 harness work | worker, temp 0, 2 repeats, final tree | 72/72 task runs; 60/72 before the work. Details in [OPENCODE_HARNESS_COMPARISON.md](../OPENCODE_HARNESS_COMPARISON.md) |
+| 2026-12-30/31 harness work | worker, temp 0, 2 repeats, final tree | 70/72 task runs (single runs of the final tree: 69–72); 60/72 before the work. Details in [OPENCODE_HARNESS_COMPARISON.md](../OPENCODE_HARNESS_COMPARISON.md) |
 | same | orchestrator, 2 repeats | 72/72 before and after |
 | 2027-01-01 checkpoint (after the TUI, event and streaming changes) | worker, temp 0, 1 run | **32/36**. Failed: BM-016, BM-041, BM-051, BM-091 |
 | same, failure re-check | the 4 failures, committed tree vs working tree, 2 runs each | identical on both (BM-016 and BM-051 fail, BM-041 and BM-091 pass), so run-to-run variance, not a regression |
