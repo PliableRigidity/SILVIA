@@ -294,7 +294,8 @@ def test_summaries():
 # ── Slash commands ────────────────────────────────────────────────────────────
 
 REQUIRED = {"help", "model", "route", "agents", "tools", "skills", "status", "config",
-            "permissions", "clear", "compact", "exit"}
+            "permissions", "clear", "compact", "exit",
+            "new", "resume", "sessions", "rename", "export"}
 
 
 def test_every_command_has_a_real_handler():

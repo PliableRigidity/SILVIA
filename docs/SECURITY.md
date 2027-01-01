@@ -58,6 +58,17 @@ to proceed".
 - Prompt-injection resistance depends on the model. The benchmark's BM-070 and
   BM-091 test it, and BM-091 has regressed before after unrelated prompt
   edits.
+- **Saved sessions are plain local data.** Chat sessions are written to
+  `<SILVIA_RUNTIME_DIR>/sessions.db` (git-ignored, not encrypted). Before
+  anything is written, text matching common secret patterns is replaced with
+  `[redacted]`: private keys, `sk-`/`ghp_`/`AKIA`/`xox`/`hf_`/`AIza` tokens,
+  `Authorization:` headers, `password=`/`token:`-style assignments, and tool
+  arguments named like a secret. Each stored tool output is clipped to
+  `SILVIA_SESSION_TOOL_CHARS`. Anything else a tool printed or a file
+  contained is stored as it was, so a secret in an unusual format can end up
+  in the file. `SILVIA_SESSIONS=0` turns saving off; `silvia sessions delete`
+  removes a session. Resuming never restores "always" approvals and never
+  re-runs a stored tool call.
 - `.env` is shared with the CMD-CTR backend and holds that application's API
   keys. SILVIA's write tools refuse to write `.env`, but `read_file` can read
   it when it is inside the roots.

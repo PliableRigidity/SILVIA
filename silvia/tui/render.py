@@ -254,3 +254,64 @@ class _ModelTable:
             t.append("  " + ctx, style="dim")
             t.no_wrap, t.overflow = True, "ellipsis"
             yield t
+
+
+# ── Sessions ──────────────────────────────────────────────────────────────────
+
+def resumed_block(restored, conv) -> Group:
+    """What the user needs to know after /resume (no claims beyond the record)."""
+    import datetime
+    from silvia.orchestration.harness import estimate_tokens
+    info = restored.info
+    started = datetime.datetime.fromtimestamp(info.created).strftime("%Y-%m-%d %H:%M")
+    head = Text()
+    head.append(f"{G.ok} Resumed ", style="ok")
+    head.append(info.display_title, style="bold")
+    head.append(f"  ({info.short_id} {G.sep} {plural(info.messages, 'message')} {G.sep} started {started})",
+                style="dim")
+    lines: list[Any] = [head]
+    kept = sum(1 for m in restored.history if m.role.value == "user")
+    ctx = (f"The model continues with {kept} of {plural(restored.turns, 'earlier request')} "
+           f"(~{k_tokens(estimate_tokens(restored.history))} tokens)")
+    if kept < restored.turns:
+        ctx += "; older ones are shown above but not sent"
+    lines.append(info_line(ctx + f". model {conv.model_override or 'auto'} {G.sep} route {conv.route_mode}."))
+    lines.append(info_line("Earlier tool calls are history only: nothing is run again, and approvals "
+                           "given before are not carried over."))
+    if restored.unfinished_subagents or restored.unfinished_tools:
+        lines.append(Text(f"  {G.up} Work that had not finished (subagents, background commands) is not "
+                          "running now.", style="warn"))
+    if restored.other_cwd:
+        lines.append(Text(f"  {G.up} This session was started in {short_path(restored.other_cwd)}; "
+                          f"you are in {short_path(os.getcwd())}. Paths in earlier turns refer to the first.",
+                          style="warn"))
+    if restored.interrupted_request:
+        lines.append(Text(f"  {G.up} The last request did not finish. It is in the input box: Enter sends it "
+                          "again, Ctrl+C clears it.", style="warn"))
+    return Group(*lines)
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def session_label(s, current: str | None = None, snippet: str = "") -> str:
+    """Two lines for the session picker: title, then the details."""
+    from silvia.sessions import age
+    title = s.display_title
+    if s.id == current:
+        title += "  (this session)"
+    bits = [age(s.updated), plural(s.messages, "message")]
+    model = s.last_model or s.last_role or ""
+    if model:
+        bits.append(model.split(" (")[0])
+    bits.append(short_path(s.cwd))
+    bits.append(s.short_id)
+    if s.owned_by_other():
+        bits.append("open in another SILVIA")
+    elif s.interrupted:
+        bits.append("last request interrupted")
+    label = f"{title}\n{f' {G.sep} '.join(bits)}"
+    if snippet and snippet.strip("…").lower()[:40] not in s.title.lower():
+        label += f"\nmatch: {snippet}"
+    return label

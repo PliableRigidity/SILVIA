@@ -227,6 +227,144 @@ async def cmd_exit(app, arg: str) -> None:
     app.exit()
 
 
+# ── Sessions ──────────────────────────────────────────────────────────────────
+
+def _store(app):
+    """The session store, or None (with a message) when sessions are off."""
+    import silvia.config as cfg
+    if app.conv.recorder is not None:
+        return app.conv.recorder.store
+    if not cfg.SESSIONS_ENABLED:
+        app.print(r.info_line("Sessions are turned off (SILVIA_SESSIONS=0): nothing is saved."))
+        return None
+    from silvia.sessions import get_session_store
+    return get_session_store()
+
+
+async def cmd_new(app, arg: str) -> None:
+    old = app.conv.session_id
+    app.conv.new_session()
+    note = ("New conversation. The previous one is saved: /resume opens it again."
+            if old else "New conversation.")
+    app.new_screen(r.info_line(note))
+
+
+async def pick_session(app, query: str = "") -> str | None:
+    """The session picker: type to search titles, folders and messages; Tab
+    switches between this folder and all folders."""
+    import os
+    store = _store(app)
+    if store is None:
+        return None
+    scope = {"here": False}
+    cwd = os.getcwd()
+
+    def search(q: str):
+        hits = store.search(q, limit=200)
+        if scope["here"]:
+            hits = [(s, snip) for s, snip in hits
+                    if os.path.normcase(s.cwd) == os.path.normcase(cwd)]
+        return [(s.id, r.session_label(s, app.conv.session_id, snip if q else ""))
+                for s, snip in hits if s.messages or s.id == app.conv.session_id]
+
+    def tab():
+        scope["here"] = not scope["here"]
+
+    title = "Resume a session (newest first)"
+    if not search(""):
+        app.print(r.info_line("No saved sessions yet. Conversations are saved from their first request."))
+        return None
+    return await app.select(title, [], search=search, query=query, visible=6, on_tab=tab,
+                            hint="type to search, Tab this folder/all")
+
+
+async def cmd_resume(app, arg: str) -> None:
+    from silvia.sessions import SessionError
+    store = _store(app)
+    if store is None:
+        return
+    ref = arg.strip()
+    target = None
+    if ref:
+        try:
+            target = store.get(ref).id             # an id or id prefix
+        except SessionError:
+            target = None
+    if target is None:
+        target = await pick_session(app, ref)
+    if not target:
+        return
+    if target == app.conv.session_id:
+        app.print(r.info_line("That is the session you are in."))
+        return
+    app.resume_session(target)
+
+
+async def cmd_sessions(app, arg: str) -> None:
+    from silvia.sessions import age
+    store = _store(app)
+    if store is None:
+        return
+    q = arg.strip()
+    hits = store.search(q, limit=20) if q else [(s, "") for s in store.list(limit=20)]
+    hits = [(s, snip) for s, snip in hits if s.messages or s.id == app.conv.session_id]
+    if not hits:
+        app.print(r.info_line(f"No saved sessions match '{q}'." if q else "No saved sessions yet."))
+        return
+    t = Table.grid(padding=(0, 2))
+    t.add_column(style="accent", no_wrap=True)
+    t.add_column(style="dim", no_wrap=True)
+    t.add_column(style="dim", no_wrap=True, justify="right")
+    t.add_column(min_width=16, ratio=3, overflow="fold")
+    t.add_column(style="dim", no_wrap=True, overflow="ellipsis", ratio=2, max_width=48)
+    for s, snip in hits:
+        title = s.display_title + ("  (this session)" if s.id == app.conv.session_id else "")
+        if s.interrupted:
+            title += "  [interrupted]"
+        t.add_row(s.short_id, age(s.updated), str(s.messages), title, r.short_path(s.cwd))
+    head = f"Sessions matching '{q}'" if q else "Recent sessions"
+    app.print(Text(head, style="bold"), t,
+              r.info_line(f"/resume <id> opens one {r.G.sep} /resume alone opens the picker {r.G.sep} "
+                          f"stored in {store.path}"))
+
+
+async def cmd_rename(app, arg: str) -> None:
+    title = arg.strip()
+    if not title:
+        app.print(r.error_line("give the new title: /rename <title>"))
+        return
+    sid = app.conv.session_id
+    if sid is None:
+        app.print(r.info_line("Nothing is saved yet: this conversation is saved from its first request."))
+        return
+    info = app.conv.recorder.store.rename(sid, title)
+    app.conv.recorder.info = info
+    app.print(r.info_line(f"Session renamed: {info.title}"))
+
+
+async def cmd_export(app, arg: str) -> None:
+    import os
+    from pathlib import Path
+    from silvia.sessions import export
+    sid = app.conv.session_id
+    if sid is None:
+        app.print(r.info_line("Nothing is saved yet: this conversation is saved from its first request."))
+        return
+    parts = arg.split(maxsplit=1)
+    fmt = "md"
+    if parts and parts[0].lower() in ("md", "markdown", "json"):
+        fmt = "json" if parts[0].lower() == "json" else "md"
+        parts = parts[1:]
+    dest = parts[0].strip().strip('"') if parts else ""
+    store = app.conv.recorder.store
+    info, entries = store.get(sid), store.entries(sid)
+    path = Path(dest) if dest else Path(os.getcwd()) / f"silvia-session-{info.short_id}.{fmt}"
+    text = export.to_json(info, entries) if fmt == "json" else export.to_markdown(info, entries)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    app.print(r.info_line(f"Exported {info.messages} messages to {path}"))
+
+
 COMMANDS: dict[str, Command] = {c.name: c for c in [
     Command("help", "commands and keys", cmd_help, True),
     Command("model", "pick the model: auto, worker or orchestrator", cmd_model, True),
@@ -237,6 +375,11 @@ COMMANDS: dict[str, Command] = {c.name: c for c in [
     Command("status", "re-check the model servers", cmd_status, True),
     Command("config", "effective settings and paths", cmd_config, True),
     Command("permissions", "folders, approvals, revoke 'always'", cmd_permissions, True),
+    Command("new", "start a new conversation (the current one stays saved)", cmd_new),
+    Command("resume", "pick a saved session and continue it", cmd_resume),
+    Command("sessions", "list saved sessions, or search them: /sessions <text>", cmd_sessions, True),
+    Command("rename", "rename this session: /rename <title>", cmd_rename, True),
+    Command("export", "save this session as Markdown or JSON: /export [md|json] [path]", cmd_export, True),
     Command("clear", "forget the conversation so far", cmd_clear),
     Command("compact", "shrink history: keep the last 4 turns, clip old tool output", cmd_compact),
     Command("exit", "quit SILVIA", cmd_exit, True),

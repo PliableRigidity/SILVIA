@@ -190,6 +190,16 @@ In the TUI:
 - `PgUp` / `PgDn` (or the mouse wheel) scroll back through the conversation;
 - `Ctrl+D` exits, and the shell's screen comes back as it was.
 
+Conversations are saved as they happen (`.silvia\sessions.db`):
+
+```powershell
+silvia --continue                   # pick up the most recent conversation here
+silvia --resume                     # choose one from a searchable list
+silvia sessions list                # saved sessions; also show, search, rename, export, delete
+```
+
+In the TUI, `/new` starts a new conversation and `/resume` opens the picker.
+
 ## 8. Platform notes
 
 | Platform | Status | Notes |

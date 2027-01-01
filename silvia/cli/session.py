@@ -104,7 +104,9 @@ class Conversation:
 
     def __init__(self, *, model_override: str | None = None, route_mode: str = "auto"):
         self._model_override = (model_override or "").strip().lower() or None
-        self.route_mode = route_mode if route_mode in self.ROUTE_MODES else "auto"
+        self._route_mode = route_mode if route_mode in self.ROUTE_MODES else "auto"
+        # Saves the conversation as it happens (silvia/sessions); None = not saved.
+        self.recorder = None
         self._mm = get_model_manager()
         self._harness = Harness(model_manager=self._mm)
         self._router = get_router()
@@ -126,7 +128,23 @@ class Conversation:
         v = (value or "").strip().lower() or None
         if v not in (None, "worker", "orchestrator"):
             raise ValueError(f"unknown model tier: {value}")
+        changed = v != self._model_override
         self._model_override = v
+        if changed and self.recorder:
+            self.recorder.setting(model_override=v)
+
+    @property
+    def route_mode(self) -> str:
+        return self._route_mode
+
+    @route_mode.setter
+    def route_mode(self, value: str) -> None:
+        if value not in self.ROUTE_MODES:
+            raise ValueError(f"unknown routing mode: {value}")
+        changed = value != self._route_mode
+        self._route_mode = value
+        if changed and self.recorder:
+            self.recorder.setting(route_mode=value)
 
     @property
     def history(self) -> list[ChatMessage]:
@@ -134,6 +152,67 @@ class Conversation:
 
     def clear(self) -> None:
         self._history.clear()
+        if self.recorder:
+            self.recorder.marker("clear")
+
+    # ── Sessions (saved conversations, silvia/sessions) ──────────────────────
+
+    @property
+    def session_id(self) -> str | None:
+        return self.recorder.id if self.recorder else None
+
+    def start_recording(self, store=None):
+        """Save this conversation from now on (unless SILVIA_SESSIONS=0).
+        The session itself is created with the first request."""
+        from silvia import config as cfg
+        from silvia.sessions import SessionRecorder, get_session_store
+        if not cfg.SESSIONS_ENABLED:
+            return None
+        try:
+            store = store or get_session_store()
+        except Exception:
+            log.exception("session store unavailable; this conversation is not saved")
+            return None
+        self.stop_recording()
+        self.recorder = SessionRecorder(store).attach()
+        self.recorder.setting(model_override=self._model_override, route_mode=self._route_mode)
+        return self.recorder
+
+    def stop_recording(self) -> None:
+        if self.recorder:
+            self.recorder.close()
+            self.recorder = None
+
+    def new_session(self) -> None:
+        """Start over: an empty history, no approvals, a new saved session."""
+        store = self.recorder.store if self.recorder else None
+        self._history = []
+        self._always_allowed.clear()
+        if store is not None:
+            self.start_recording(store)
+
+    def resume(self, ref: str):
+        """Continue a saved session: its model context and settings come back;
+        its tool calls are context only (nothing is run again) and approvals
+        given in it are not restored. Returns silvia.sessions.Restored."""
+        from silvia.sessions import SessionRecorder, get_session_store, load
+        store = self.recorder.store if self.recorder else get_session_store()
+        restored = load(store, ref)          # claims it; raises if it is open elsewhere
+        old, self.recorder = self.recorder, None
+        if old:
+            old.detach() if old.id == restored.info.id else old.close()
+        self._history = list(restored.history)
+        self._always_allowed.clear()
+        try:
+            self._model_override = None
+            self.set_model_override(restored.info.model_override)
+        except ValueError:
+            self._model_override = None
+        self._route_mode = (restored.info.route_mode if restored.info.route_mode in self.ROUTE_MODES
+                            else "auto")
+        self.recorder = SessionRecorder(store, session=restored.info).attach()
+        self.recorder.resumed()
+        return restored
 
     # ── One turn ─────────────────────────────────────────────────────────────
 
@@ -159,47 +238,60 @@ class Conversation:
     async def respond(self, text: str, *, stream: bool = False) -> tuple[str, str]:
         """Answer one message. Returns (reply, who): who is "local" for a
         DIRECT reply, else the model role. Raises NoModelAvailable, and
-        re-raises CancelledError after noting the interruption in history."""
+        re-raises CancelledError after noting the interruption in history.
+        With a recorder, the request is saved first and the outcome after."""
+        rec = self.recorder
+        if rec:
+            rec.user(text)
+        try:
+            reply, who, exchange = await self._answer(text, stream)
+        except asyncio.CancelledError:
+            # Keep the request in history so "try again" still makes sense, but
+            # none of the half-finished tool exchange.
+            from silvia.sessions.history import INTERRUPTED_NOTE
+            self._history.append(ChatMessage.user(text))
+            self._history.append(ChatMessage.assistant(INTERRUPTED_NOTE))
+            if rec:
+                rec.interrupted("cancelled")
+            raise
+        except Exception as e:
+            if rec:
+                rec.failed_turn(str(e) or type(e).__name__)
+            raise
+        if rec:
+            rec.assistant(reply, who=who, exchange=exchange)
+        return reply, who
+
+    async def _answer(self, text: str, stream: bool) -> tuple[str, str, list[ChatMessage]]:
         route = await self.route(text)
         if route.category == RouteCategory.DIRECT:
             reply = self._direct_response(text)
             self._history.append(ChatMessage.user(text))
             self._history.append(ChatMessage.assistant(reply))
-            return reply, "local"
+            return reply, "local", []
         role = self._pick_role(route.category)
         if role is None:
             raise NoModelAvailable("No model is online. Start the servers: silvia models serve")
         messages = [ChatMessage.system(self._system_prompt)] + self._history + [ChatMessage.user(text)]
         exchange: list[ChatMessage] = []
-        try:
-            reply = await self._harness.run(Task(objective=text), messages, model_role=role,
-                                            stream=stream, exchange=exchange)
-        except asyncio.CancelledError:
-            # Keep the request in history so "try again" still makes sense, but
-            # none of the half-finished tool exchange.
-            self._history.append(ChatMessage.user(text))
-            self._history.append(ChatMessage.assistant("(Interrupted by the user before finishing.)"))
-            raise
+        reply = await self._harness.run(Task(objective=text), messages, model_role=role,
+                                        stream=stream, exchange=exchange)
         if reply.startswith("Error:"):
             raise RuntimeError(reply[len("Error:"):].strip())
         self._remember(text, exchange, reply)
-        return reply, role.value
+        return reply, role.value, exchange
 
     def compact(self, keep_turns: int = 4, clip: int = 200) -> tuple[int, int]:
         """Shrink the history without a model call: keep the last ``keep_turns``
         user turns and clip every older tool result to ``clip`` characters.
-        Returns (estimated tokens before, after)."""
+        Returns (estimated tokens before, after). A saved session keeps the
+        whole conversation; only the model's context is compacted."""
         from silvia.orchestration.harness import estimate_tokens
+        from silvia.sessions.history import compact_messages
         before = estimate_tokens(self._history)
-        users = [i for i, m in enumerate(self._history) if m.role.value == "user"]
-        if len(users) > keep_turns:
-            self._history = self._history[users[-keep_turns]:]
-        out = []
-        for m in self._history:
-            if m.tool_call_id and len(m.content or "") > clip:
-                m = ChatMessage.tool_result(m.tool_call_id, m.content[:clip] + " [... compacted]", m.name or "")
-            out.append(m)
-        self._history = out
+        self._history = compact_messages(self._history, keep_turns, clip)
+        if self.recorder:
+            self.recorder.marker("compact", keep_turns=keep_turns, clip=clip)
         return before, estimate_tokens(self._history)
 
     # A turn's tool calls stay in the history so the next turn knows what was
@@ -224,14 +316,8 @@ class Conversation:
     def _trim_history(self) -> None:
         """Drop the oldest turns, cutting only at a user message so a tool call
         is never separated from its result (the server rejects that)."""
-        if len(self._history) <= self.HISTORY_MAX_MESSAGES:
-            return
-        start = len(self._history) - self.HISTORY_MAX_MESSAGES // 2
-        for i in range(start, len(self._history)):
-            if self._history[i].role.value == "user":
-                self._history = self._history[i:]
-                return
-        self._history = self._history[-1:]
+        from silvia.sessions.history import trim_messages
+        self._history = trim_messages(self._history, self.HISTORY_MAX_MESSAGES)
 
     def _pick_role(self, category: RouteCategory) -> Optional[ModelRole]:
         """Choose the model tier, honouring --model and falling back if offline."""
@@ -279,6 +365,8 @@ class ChatSession(Conversation):
         # Default: the agentic loop, so the model can actually call its tools.
         super().__init__(model_override=model_override)
         self._stream = stream
+        self._last_error = ""
+        self.intro: list = []     # shown after the banner (e.g. a resumed session)
 
     async def _approve(self, tool_name: str, arguments: dict) -> bool:
         """Interactive y/n/always prompt before a confirmable tool runs."""
@@ -338,6 +426,8 @@ class ChatSession(Conversation):
             d.status(f"Online: {', '.join(r.value for r in online)}")
 
         print()
+        for show in self.intro:
+            show()
 
         while True:
             try:
@@ -357,16 +447,27 @@ class ChatSession(Conversation):
                 self._print_help()
                 continue
             if user_input.strip().lower() == "/clear":
-                self._history.clear()
+                self.clear()
                 d.info("Conversation cleared.")
                 continue
             if user_input.strip().lower() == "/status":
                 await self._show_status()
                 continue
 
-            await self._process(user_input.strip())
+            if user_input.strip().lower() == "/new":
+                self.new_session()
+                d.info("New conversation started.")
+                continue
+
+            try:
+                await self._process(user_input.strip())
+            except asyncio.CancelledError:
+                if self.recorder:
+                    self.recorder.interrupted("cancelled")
+                raise
 
         get_permission_engine().set_approver(None)
+        self.stop_recording()
         await self._mm.close_all()
 
     async def _get_input(self) -> str:
@@ -376,6 +477,9 @@ class ChatSession(Conversation):
     async def _process(self, text: str) -> None:
         from silvia.cli import display as d
 
+        rec = self.recorder
+        if rec:
+            rec.user(text)
         route = await self.route(text)
 
         # Handle direct responses without model
@@ -386,12 +490,16 @@ class ChatSession(Conversation):
             d.response_chunk(response)
             d.response_end()
             self._history.append(ChatMessage.assistant(response))
+            if rec:
+                rec.assistant(response, who="local")
             return
 
         # Determine model tier
         model_role = self._pick_role(route.category)
         if model_role is None:
             d.error("No model available. Start the model servers: silvia models serve")
+            if rec:
+                rec.failed_turn("No model is online.")
             return
         model_name = "Ornith" if model_role == ModelRole.ORCHESTRATOR else "Worker"
 
@@ -401,13 +509,18 @@ class ChatSession(Conversation):
         messages = [ChatMessage.system(self._system_prompt)] + self._history + [ChatMessage.user(text)]
 
         exchange: list[ChatMessage] = []
+        self._last_error = ""
         if self._stream:
             full_response = await self._stream_reply(text, messages, model_role)
         else:
             full_response = await self._agentic_reply(text, messages, model_role, exchange)
         if full_response is None:
+            if rec:
+                rec.failed_turn(self._last_error or "the request failed")
             return
         self._remember(text, exchange, full_response)
+        if rec:
+            rec.assistant(full_response, who=model_role.value, exchange=exchange)
 
     async def _agentic_reply(
         self, text: str, messages: list[ChatMessage], model_role: ModelRole,
@@ -432,9 +545,11 @@ class ChatSession(Conversation):
             )
         except Exception as e:
             d.error(f"Model error: {e}")
+            self._last_error = f"Model error: {e}"
             return None
         if result.startswith("Error:"):
             d.error(result[len("Error:"):].strip())
+            self._last_error = result[len("Error:"):].strip()
             return None
         d.response_start()
         d.response_chunk(result)
@@ -471,6 +586,7 @@ class ChatSession(Conversation):
         d.section("SILVIA Commands")
         print("  /help    — this help message")
         print("  /clear   — clear conversation history")
+        print("  /new     — start a new conversation (saved as a new session)")
         print("  /status  — show model and tool status")
         print("  /exit    — quit SILVIA")
         print()

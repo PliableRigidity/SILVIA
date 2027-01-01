@@ -24,7 +24,8 @@ CMD-CTR/
 │   ├── skills/                 loader.py, registry.py, examples/git-helper/SKILL.md
 │   ├── benchmark/              runner.py, tasks/task_suite.py, fixtures/, diagnose_gpu.py
 │   ├── meta_harness/           experiment.py
-│   └── tests/                  pytest suite (241 tests)
+│   ├── sessions/               store.py (SQLite), recorder.py, history.py, restore.py, export.py, redact.py
+│   └── tests/                  pytest suite (270 tests)
 ├── scripts/                    model launchers (.bat), install_silvia_command.ps1/.sh
 ├── docs/                       this documentation; docs/backend/ = the older CMD-CTR backend docs
 ├── pyproject.toml              packaging for silvia/ only
@@ -51,7 +52,7 @@ The editable install means edits apply immediately, with no reinstall
 ## Tests
 
 ```powershell
-.venv\Scripts\python -m pytest silvia/tests -q          # SILVIA: 241 tests, ~15 s, no models needed
+.venv\Scripts\python -m pytest silvia/tests -q          # SILVIA: 270 tests, ~15 s, no models needed
 python -m pytest backend/tests -q                        # CMD-CTR backend: 377 tests (system Python: needs FastAPI, not in .venv)
 ```
 

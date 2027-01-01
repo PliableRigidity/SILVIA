@@ -291,10 +291,11 @@ flowchart TB
 
 | Component | Source | Lines | Responsibility | Talks to |
 |---|---|---|---|---|
-| Configuration | `silvia/config.py` | 134 | Every setting, from the environment or `<SILVIA_HOME>/.env` | read at call time by everything |
+| Configuration | `silvia/config.py` | 153 | Every setting, from the environment or `<SILVIA_HOME>/.env` | read at call time by everything |
 | Event bus | `silvia/events.py` | 89 | In-process publish/subscribe; tags events with a `source` (main or a subagent id) | core → TUI |
-| CLI | `silvia/cli/` | 1,489 | argparse commands, `Conversation`, plain REPL, approval prompts | router, harness, model manager |
-| TUI | `silvia/tui/` | 1,613 | full-screen interactive interface: scrollable transcript, live area, status bar, slash commands, approval menu | `Conversation`, event bus |
+| CLI | `silvia/cli/` | 1,829 | argparse commands (including `sessions`, `--continue`, `--resume`), `Conversation`, plain REPL, approval prompts | router, harness, model manager, sessions |
+| TUI | `silvia/tui/` | 2,060 | full-screen interactive interface: scrollable transcript, live area, status bar, slash commands, approval menu, session picker, transcript replay | `Conversation`, event bus |
+| Sessions | `silvia/sessions/` | 1,041 | saving conversations as they happen (SQLite), restoring the model context, search, export, redaction, crash recovery | event bus, `Conversation` |
 | Orchestration | `silvia/orchestration/` | 1,094 | the agent loop, subagents, session facts, the task record | models, tools |
 | Routing | `silvia/routing/` | 186 | classify requests: DIRECT, WORKER, ORCHESTRATOR | router model (optional) |
 | Inference | `silvia/inference/` | 822 | the model registry, the manager and the clients; streaming | local HTTP servers |
@@ -366,6 +367,11 @@ flowchart LR
     tui_app --> tui_render["tui/render.py"]
     tui_app --> tui_cmds["tui/commands.py"]
     tui_app --> tui_tx["tui/transcript.py"]
+    tui_app --> tui_replay["tui/replay.py"] --> sess_store
+    session --> sess_rec["sessions/recorder.py"] --> sess_store["sessions/store.py"]
+    sess_rec --> events
+    session --> sess_restore["sessions/restore.py"] --> sess_hist["sessions/history.py"]
+    sess_restore --> sess_store
     session --> router["routing/router.py"]
     session --> harness["orchestration/harness.py"]
     session --> context["orchestration/context.py"]
@@ -645,6 +651,10 @@ Event kinds:
 - agent manager: `subagent_spawn`, `subagent_status`, `subagent_result`;
 - permission engine: `permission`;
 - Conversation: `route`.
+
+The session recorder (§8.6) is a second subscriber on the same bus. It writes
+tool calls, subagents and notices to the session store, so persistence needed
+no change to the harness.
 
 The context figure in the status bar comes only from token usage the server
 reported, never from an estimate.
@@ -1270,7 +1280,8 @@ The harness reports what the model said; it doesn't correct it (§10.6).
 | `/tools`, `/skills` | what the model can use |
 | `/status`, `/config` | re-check the servers; effective settings and paths |
 | `/permissions` | folder roots, the approval policy, revoke "always" answers |
-| `/clear`, `/compact` | forget the conversation; keep the last 4 turns with tool output clipped to 200 characters |
+| `/clear`, `/compact` | forget the conversation; keep the last 4 turns with tool output clipped to 200 characters. Both change only the model's context; the saved session keeps everything |
+| `/new`, `/resume`, `/sessions`, `/rename`, `/export` | saved sessions (§8.6) |
 | `/help`, `/exit` (`/quit`, `/q`) | |
 
 Keys:
@@ -1284,10 +1295,10 @@ Keys:
 | Ctrl+R | search history |
 | Ctrl+D | exit |
 
-Sessions:
-- input history is saved to `.silvia/chat_history`;
+Files:
+- input lines are saved to `.silvia/chat_history` (Ctrl+R searches them);
 - the TUI log goes to `.silvia/tui.log`;
-- conversations are **not** persisted across restarts (Phase 4).
+- conversations are saved to `.silvia/sessions.db` (§8.6).
 
 ### 8.5 Tool, subagent and permission displays
 
@@ -1302,6 +1313,102 @@ Sessions:
   choices are *Yes* / *Yes for this tool this session* / *No*; Esc and
   Ctrl+C mean No. Keys are ignored for 0.5 s after the menu opens, so a
   typed-ahead Enter can't approve a command the user hasn't read.
+
+### 8.6 Persistent sessions
+
+Added 2027-01-01. Every chat conversation, in the TUI and in plain chat, is
+saved while it happens and can be resumed after SILVIA exits, crashes or is
+killed.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant C as Conversation
+    participant R as SessionRecorder
+    participant B as EventBus
+    participant H as Harness
+    participant S as sessions.db
+    U->>C: request
+    C->>R: user(text)
+    R->>S: insert user entry, open turn (commit)
+    C->>H: run(messages)
+    H->>B: tool_call, tool_result, subagent_*
+    B->>R: on_event
+    R->>S: insert tool and subagent entries (commit each)
+    H-->>C: reply and tool exchange
+    C->>R: assistant(reply, exchange)
+    R->>S: insert context messages, reply, turn end (commit)
+```
+
+**Storage.** The store is one SQLite file (the standard library's `sqlite3`,
+no new dependency), in WAL mode with `synchronous=FULL` and a busy timeout.
+- `sessions` holds one row per conversation: id, title, folder, created and
+  last-activity times, message count, model choice, routing mode, last model,
+  the owning process and the open turn. A list or the picker reads only this
+  table.
+- `entries` is append-only: one committed row per request, reply, context
+  message, tool call, tool result, subagent event, notice, marker or turn end.
+- The schema version lives in `PRAGMA user_version`. A newer schema is refused;
+  an unreadable file is set aside, not overwritten.
+
+**Two views of one conversation.** The store keeps everything. The model gets
+a rebuilt history:
+- `history.py` replays the entries through the same operations the live
+  session uses (clipping tool output to 600 characters, trimming at 60
+  messages, `/clear` and `/compact` where they happened);
+- it then drops whole turns from the oldest end until the estimate fits
+  `SILVIA_SESSION_RESTORE_TOKENS` (8,000 by default, sized for the worker's
+  16k window).
+
+The harness's own `_fit_context` still applies on every call.
+
+**What a resume does not do.** It does not run a stored tool call, restore an
+"always" approval, or assume that a subagent or background command is still
+running. A turn left open by a dead process is closed as *interrupted*. In the
+TUI its request is put back in the input box, so sending it again is the
+user's decision.
+
+**Ownership.** A session belongs to the process that has it open (pid and
+process start time, checked with psutil, which was already a dependency).
+Another SILVIA won't resume or delete it while that process lives. A killed
+process doesn't block anything: its pid is dead, or reused by a process with
+a different start time.
+
+**Redaction.** Before anything is written, private keys, common token formats,
+`Authorization:` headers and `password=`-style assignments are replaced with
+`[redacted]`, and tool output is clipped to 4,000 characters. This is pattern
+matching, not a guarantee (TROUBLESHOOTING known issue 15).
+
+**Live verification** (2027-01-01, real models, scratch runtime folder).
+Each phase ran in its own process, so a restart was a real new process:
+
+| Check | What happened |
+|---|---|
+| Record, exit, restart, resume (TUI, worker) | First process: "My project codename is KINGFISHER-3…", then a `list_directory` of `silvia/sessions`; the worker said 7 .py files (correct). Second process: `SilviaTUI(resume=…)`, the path `silvia --resume` takes. The transcript was redrawn with the tool line. Asked "what is my codename, and how many .py files did you find? don't use tools", the worker answered "Your project codename is KINGFISHER-3, and I found 7 .py files…" with **0 new tool calls** |
+| Picker | `/resume`, typing `kingf`: the list narrowed to the one matching session and showed its details |
+| Crash | An orchestrator request was streaming (more than 200 characters) when the process was killed with `TerminateProcess`. `silvia sessions list` then showed it as `[interrupted]`. Resuming it showed the interruption and put the request in the input box; no turn started and nothing ran. The saved `/model orchestrator` choice came back |
+| Real terminal | `silvia --resume e6be` in the app's Terminal panel (PowerShell under ConPTY) redrew the conversation with earlier resumes marked. Closing the tab killed SILVIA; the session was not left "open in another SILVIA" |
+| Plain chat | Piped into `silvia chat --plain`, then `silvia --continue`: the worker recalled "BLUEHERON-7" from the restored context. In that run its file listing had named 6 of the folder's 7 .py files, and the resumed answer repeated 6. The restore carries the conversation faithfully, including the model's own mistake |
+
+![A resumed session](assets/tui_session_resumed.svg)
+
+*A resumed session, captured live: the earlier requests, routing lines, the
+`list_directory` tool line and the replies are redrawn from the record, then
+a summary of what the model continues with.*
+
+![The session picker, searching](assets/tui_session_picker.svg)
+
+*`/resume` after typing "kingf": title, age, message count, last model, folder
+and id. Tab switches between this folder and all folders.*
+
+![Resuming an interrupted session](assets/tui_session_interrupted.svg)
+
+*After SILVIA was killed mid-reply: the request is marked interrupted and
+offered again in the input box, not re-sent. The text being streamed at the
+kill was not saved (known issue 16).*
+
+These are captured the same way as §8.3 (110×32, pipe-driven, live models,
+account name replaced with `~`).
 
 ---
 
@@ -1387,6 +1494,17 @@ decision → advantages → limitations → future.
 | **Limitations** | Terminal quirks: the Esc delay, glyph support, and typeahead before start-up. The full-screen TUI hides the session from the terminal's own scrollback after exit (`--plain` keeps it), and with mouse scrolling on, text selection needs Shift+drag. It is not yet tested over SSH or on native Linux. |
 | **Future** | Other front ends (web, voice) on the same event bus (Phase 2/6). |
 
+### D8. Sessions in SQLite, fed by the event bus
+
+| | |
+|---|---|
+| **Context** | Conversations were lost at exit. Saving had to be incremental (survive a crash), safe with two SILVIA processes, and independent of the models and the interface. |
+| **Alternatives** | One JSON or JSONL file per session; the backend's `SessionManager` (part of the separate CMD-CTR application, which `silvia/` doesn't import); saving only at exit. |
+| **Decision** | One SQLite file with a metadata table and an append-only entry table, written by a recorder that listens to the existing event bus and to a few calls from `Conversation`. |
+| **Advantages** | Each item is a committed transaction. Listing and search don't read whole conversations. WAL plus a busy timeout handles concurrent writers. The standard library suffices. The harness is unchanged, and the same code serves the TUI and plain chat. |
+| **Limitations** | Partial streamed text is lost on a hard kill. Redaction is pattern-based. Search is `LIKE`, not full-text indexed, which is enough for hundreds of sessions, not millions. The file is not encrypted. |
+| **Future** | Cross-session memory (Phase 4) can read the same store; FTS5 if search becomes slow. |
+
 ---
 
 ## 10. Testing and experimental results
@@ -1395,7 +1513,7 @@ decision → advantages → limitations → future.
 
 ```mermaid
 flowchart LR
-    U["Unit tests<br/>241 · no models · ~15 s"] --> I["Integration tests<br/>scripted models, pipe-driven TUI,<br/>HTTP mock transport"]
+    U["Unit tests<br/>270 · no models · ~20 s"] --> I["Integration tests<br/>scripted models, pipe-driven TUI,<br/>HTTP mock transport"]
     I --> L["Live checks<br/>status, doctor, run --json,<br/>headless TUI turn"]
     L --> B["Benchmark<br/>36 tasks × real models,<br/>temperature 0, repeats"]
     B --> C["Comparison<br/>frozen snapshots, same tree,<br/>per-task traces"]
@@ -1411,6 +1529,7 @@ flowchart LR
 | File | Tests | Covers |
 |---|---|---|
 | `test_harness_reliability.py` | 43 | reply endings, budgets, escalation, retries, overflow, trimming, tool scope (scripted models) |
+| `test_sessions.py` | 29 | store (schema version, damaged file, prefixes, search, rename, delete, ownership, two processes writing), redaction, incremental recording, restart and resume answering from the restored context, no re-execution, no restored approvals, separate histories, crash and Ctrl+C interruptions, failed turns, `/compact` and `/clear`, token budget, export, the `sessions` CLI, the TUI resume, picker, interrupted-request offer and `/new` `/rename` `/export` `/sessions` |
 | `test_tui.py` | 46 | event bus, stream assembly, harness events, LiveState, slash commands, approvals, plain fallback, the app through a pipe, the full-screen transcript (follow, scroll, resize, wheel), alternate screen and terminal restoration |
 | `test_cli_regressions.py` | 35 | regressions found in manual testing: approvals, unrequested files, prompt leaks |
 | `test_cli_commands.py` | 24 | CLI commands |
@@ -1420,7 +1539,7 @@ flowchart LR
 | `test_inference.py` | 15 | messages, registry, model manager, availability |
 | `test_agent_manager.py` | 12 | lifecycle, limits, session facts in subagent prompts |
 | `test_permissions.py` | 11 | roots, credential files, the dangerous-command block |
-| **Total** | **241** | all pass (2027-01-01) |
+| **Total** | **270** | all pass (2027-01-01) |
 
 The separate CMD-CTR backend has 377 tests, which also all pass.
 
@@ -1571,8 +1690,12 @@ baseline's 60 is not.
 | | `silvia server` background service | 📋 (placeholder exits 2) |
 | **Evaluation** | Benchmark, metrics, compare | ✅ |
 | | Meta-harness | 🧪 |
+| **Sessions** | Incremental saving, restart and resume, context rebuild, no re-execution | ✅ tested live (TUI and plain chat) |
+| | Crash recovery (interrupted turn marked, request offered) | ✅ tested live (process killed) |
+| | Picker with search, `/new` `/rename` `/export` `/sessions`, `silvia sessions …` | ✅ picker tested live through a pipe-driven terminal; rest by tests and CLI runs |
+| | Two processes at once (ownership, concurrent writes) | 🟢 automated tests |
 | **Memory** | In-session history, `/compact` | ✅ |
-| | Memory across sessions | 📋 |
+| | Memory across sessions (facts, preferences, beyond a conversation's own history) | 📋 |
 
 ### 11.2 Known bugs and technical limitations
 
@@ -1594,6 +1717,8 @@ items:
 7. The launchers and the system prompt's hardware hints are Windows-specific.
 8. `web_fetch` blocks only some private address ranges; root checks compare
    path strings, which can give false denials on Windows.
+9. Saved sessions are an unencrypted local file with pattern-based
+   redaction. A hard kill loses the reply that was streaming.
 
 ### 11.3 Open architectural questions
 
@@ -1711,7 +1836,7 @@ silvia                          # interactive interface
 ### 13.3 Reproduce the results
 
 ```powershell
-.venv\Scripts\python -m pytest silvia/tests -q           # 241 tests, no models needed
+.venv\Scripts\python -m pytest silvia/tests -q           # 270 tests, no models needed
 $env:SILVIA_TEMPERATURE = "0"
 silvia --model worker benchmark run --repeat 2 --label repro
 silvia benchmark compare repro <another-label>
@@ -1763,7 +1888,9 @@ SILVIA section of `.env.example`. The full variable table is in
 | 2026-12-31 | `252ec5f` | Harness hardening (OpenCode reference); worker 60 → 70 of 72 |
 | 2027-01-01 | `cf62789` | TUI, event bus, streaming, system-wide command |
 | 2027-01-01 | `9151330` | Documentation checkpoint; backend docs moved to `docs/backend/` |
-| 2027-01-01 | this commit series | Phase 1 fixes; this case study |
+| 2027-01-01 | `4627ae5`, `1663bde` | Phase 1 fixes; this case study |
+| 2027-01-01 | `1ac5a22` | Full-screen TUI |
+| 2027-01-01 | this commit | Persistent sessions (`silvia/sessions`) |
 
 ---
 

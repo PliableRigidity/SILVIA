@@ -53,6 +53,7 @@ flowchart LR
 | Permissions | `silvia/permissions/engine.py` | Folder roots, dangerous-command block, approvals, audit list | Working |
 | Skills | `silvia/skills/` | SKILL.md loading, search, import | Partial |
 | Events | `silvia/events.py` | In-process publish/subscribe of runtime events | Working |
+| Sessions | `silvia/sessions/` | Saving chat conversations as they happen (SQLite), resume, search, export, redaction | Working |
 | Benchmark | `silvia/benchmark/` | 36 graded tasks, metrics, result files, comparison | Working |
 | Meta-harness | `silvia/meta_harness/` | Benchmark-driven configuration experiments | Partial (prototype) |
 | Config | `silvia/config.py` | Every setting, from environment variables and `.env` | Working |
@@ -205,6 +206,9 @@ flowchart TB
     PE <-->|set_approver| APP
     C <--> APP
     C <--> PLAIN[cli/session.py ChatSession<br/>plain REPL]
+    B -->|subscribe| REC[sessions/recorder.py]
+    C -->|request · reply · turn end| REC
+    REC --> DB[(sessions.db)]
 ```
 
 - `silvia/cli/main.py`: the `silvia` command (argparse). It covers every
@@ -224,6 +228,26 @@ flowchart TB
   - Below the transcript are the live area, the approval/menu selector, the
     input and the status bar. They are redrawn as events arrive.
   - It is a pure consumer of events. Removing it changes nothing in the core.
+
+**Sessions** (`silvia/sessions/`): the conversation is saved by a
+`SessionRecorder`. It is fed from two sides:
+- `Conversation` reports requests, replies, the outcome of each turn
+  (finished, failed, interrupted), settings changes, `/clear` and `/compact`;
+- the event bus supplies everything in between: tool calls and results,
+  subagents, routing, notices.
+
+So the harness needed no changes. The store (`store.py`) is a SQLite file
+with two tables:
+- `sessions`: one row per conversation with its metadata, so listing never
+  reads a conversation;
+- `entries`: append-only, one committed row per item.
+
+`history.py` rebuilds the model's context from the entries, with the same
+trimming the live session uses, and fits it to a token budget. `restore.py`
+claims a session and closes a crashed turn as interrupted; it runs nothing.
+`tui/replay.py` draws the stored entries as transcript lines. The package
+imports no inference client and no interface code. Details in
+[CLI_REFERENCE.md](CLI_REFERENCE.md#sessions).
 
 **Event bus** (`silvia/events.py`): synchronous, in-process and best effort.
 A failing subscriber is logged and ignored, and with no subscribers `emit` is
@@ -258,7 +282,8 @@ from a context variable. That is how the TUI indents subagent activity.
 | Configuration | `<home>/.env` (shared with the backend) | environment variables |
 | User skills | `<home>/.agents/skills/` | `SILVIA_SKILLS_DIR` |
 | Built-in skills | `silvia/skills/examples/` | none |
-| Runtime data | `<home>/.silvia/`: `tool-output/`, `background/`, `chat_history`, `tui.log` | `SILVIA_RUNTIME_DIR` |
+| Runtime data | `<home>/.silvia/`: `tool-output/`, `background/`, `chat_history` (input lines), `tui.log` | `SILVIA_RUNTIME_DIR` |
+| Chat sessions | `<home>/.silvia/sessions.db` (SQLite, WAL) | `SILVIA_RUNTIME_DIR`, `SILVIA_SESSIONS` |
 | Benchmark results | `<home>/benchmark_results/` | none |
 | Meta-harness history | `<home>/.meta_harness/` | none |
 | Model files | `~/.cache/llama` (llama.exe) and PolyStrata's data folder | `LLAMA_CACHE`, `POLYSTRATA_DATA` |

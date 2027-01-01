@@ -15,6 +15,12 @@ Global options go **before** the command:
 | `--version` | print the version (`4.0.0.dev0`) |
 | `--model worker\|orchestrator` | force the model tier for `chat` and `run` |
 | `--profile NAME` | override `SILVIA_PROFILE` for this run: `full_routing`, `worker_only` or `orchestrator_only` (see [ORCHESTRATION.md](ORCHESTRATION.md#execution-profiles)). Any other value exits with code 2 |
+| `-c`, `--continue` | chat: continue the most recent saved session started in this folder (otherwise the most recent anywhere). Sessions open in another running SILVIA are skipped. With none saved, a new session starts |
+| `-r`, `--resume [ID]` | chat: resume a saved session by id or a unique id prefix (4+ characters). Without an ID: the TUI opens the session picker; plain chat prints a numbered list |
+
+`--continue` and `--resume` are for chat only (`silvia --continue status`
+exits with code 2). `--model` given with them wins over the model saved in the
+session.
 
 Example: `silvia --model orchestrator run "summarise the README"`.
 
@@ -42,6 +48,12 @@ Example: `silvia --model orchestrator run "summarise the README"`.
 | `silvia meta-harness promote <id>` / `rollback <id>` | accept or reject an experiment. Promotion affects only that process | Partial |
 | `silvia config show` | effective settings, each with the variable that sets it | Working |
 | `silvia config paths` | where code, config, skills, runtime data, the TUI log, results and models live | Working |
+| `silvia sessions list [--here] [-n N] [--json]` | saved chat sessions, newest first: id, age, messages, last model, title, folder; `[interrupted]` / `[open in another SILVIA]` flags. `silvia sessions` alone is the same | Working |
+| `silvia sessions show <id> [--tool-output]` | print a session as Markdown | Working |
+| `silvia sessions search <text> [-n N]` | sessions whose title, folder or messages contain the text (case-insensitive), with the matching line | Working |
+| `silvia sessions rename <id> <title>` | give a session a title (otherwise it is named after its first request) | Working |
+| `silvia sessions export <id> [--format md\|json] [-o FILE\|-] [--tool-output]` | write a session to a file (default `silvia-session-<id>.<format>` in this folder; `-o -` prints it) | Working |
+| `silvia sessions delete <id> [--yes]` | delete a session permanently. Asks first; without a console it refuses unless `--yes` is given. A session open in another running SILVIA can't be deleted | Working |
 | `silvia server` | **not implemented**: says SILVIA has no background service yet, exits 2 | Placeholder, by design |
 
 ### `silvia run`
@@ -70,8 +82,8 @@ Example: `silvia --model orchestrator run "summarise the README"`.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | the task failed (`run`), or a subagent report said `state="failed"` (`agents run`) |
-| 2 | `silvia server` (not implemented) |
+| 1 | the task failed (`run`), a subagent report said `state="failed"` (`agents run`), or a `sessions` action failed (unknown id, nothing matched, delete declined) |
+| 2 | `silvia server` (not implemented); `--continue`/`--resume` with a command other than chat; `sessions delete` with no console and no `--yes` |
 | 3 | no model online (`run`) |
 
 ## The interactive interface (TUI)
@@ -138,8 +150,13 @@ drops the queue along with the running request.
 | `/status` | re-check the model servers |
 | `/config` | effective settings and paths |
 | `/permissions` | read/write folders, which tools ask, and revoke an "always" answer |
-| `/clear` | forget the conversation so far |
-| `/compact` | shrink the history without a model call: keep the last 4 turns, clip old tool output |
+| `/new` | start a new conversation: empty history, no "always" approvals, a fresh screen. The previous one stays saved |
+| `/resume [id or text]` | the session picker (below); with an id or id prefix, resume that session directly; with other text, the picker opens already searching for it |
+| `/sessions [text]` | list the 20 most recent saved sessions, or search them |
+| `/rename <title>` | rename the current session |
+| `/export [md\|json] [path]` | write the current session to a file (default `silvia-session-<id>.md` in the current folder) |
+| `/clear` | forget the conversation so far (the model's context only: the saved session keeps it) |
+| `/compact` | shrink the history without a model call: keep the last 4 turns, clip old tool output. The saved session keeps everything |
 | `/exit` | quit (also `/quit`, `/q`) |
 
 **Approvals** appear as a menu above the input. The menu shows:
@@ -155,12 +172,26 @@ is still decided by the permission engine, exactly as in plain chat.
 The model's `ask_user` questions are answered the same way: a menu when it
 offers choices, otherwise the next thing you type.
 
+**The session picker** (`/resume`, or `silvia --resume` with no id) lists
+saved sessions newest first, six at a time. Each entry shows the title, then
+how long ago it was used, the number of messages, the last model, the folder
+and the id, with "last request interrupted" or "open in another SILVIA" where
+that applies. Type to search titles, folders and message text (the matching
+line is shown), Backspace to edit the search, Tab to switch between this
+folder and all folders, Up/Down and PgUp/PgDn to move, Enter to resume, Esc to
+cancel.
+
+A **resumed session** is drawn again in the transcript from the record (requests,
+routing lines, tool lines, subagents, notices, replies, earlier resumes), followed
+by a summary of what the model continues with. See [Sessions](#sessions).
+
 Logs go to `.silvia/tui.log`, not the screen. Anything written to the
 terminal would tear the full-screen layout.
 
 When you exit, the conversation is not left on the shell's screen, because the
-shell's own screen is restored. To keep a session's output in the terminal's
-scrollback, or to select text freely, use `silvia chat --plain`.
+shell's own screen is restored. It is saved, though: `silvia --continue`
+brings it back, and `silvia sessions show <id>` prints it. To keep the output in
+the terminal's scrollback, or to select text freely, use `silvia chat --plain`.
 
 **Plain chat** (line-based, as before) is used:
 - automatically when input or output is redirected, when `TERM=dumb`, or when
@@ -180,9 +211,73 @@ symbols. The classic Windows console gets ASCII. To choose, set
 `SILVIA_PLAIN=1`) is line-based:
 - approval prompts are `y` (yes), `n` (no) and `a` (always for this tool this
   session);
-- its commands are `/help`, `/clear`, `/status` and `/exit` (or `exit` /
-  `quit`; Ctrl+D also leaves). The TUI's other slash commands are not
-  available there.
+- its commands are `/help`, `/clear`, `/new`, `/status` and `/exit` (or
+  `exit` / `quit`; Ctrl+D also leaves). The TUI's other slash commands are not
+  available there;
+- it saves sessions too, and takes `--continue` and `--resume`: a resumed
+  session prints its last few exchanges after the banner.
+
+## Sessions
+
+Every chat conversation (TUI and plain chat) is saved as it happens to
+`<SILVIA_RUNTIME_DIR>/sessions.db`, a local SQLite file. `silvia run`, `agents
+run` and benchmarks are not saved.
+
+**What is saved**, each item as soon as it happens, in its own committed write:
+- each request, before the model is called;
+- routing, tool calls (name and arguments) and their results (output clipped
+  to `SILVIA_SESSION_TOOL_CHARS`), text written before tool calls, subagent
+  starts and reports, notices, declined approvals;
+- each reply with the model role and name that produced it, then the end of
+  the turn (finished, failed with its error, or interrupted, with the text
+  streamed so far if you pressed Ctrl+C);
+- the model-context messages of each finished turn (tool results at 600
+  characters, as the live history keeps them);
+- `/model` and `/route` changes, `/clear` and `/compact`, and each resume;
+- per session: id, title, folder, creation and last-activity times, message
+  count, model choice, routing mode, last model.
+
+A session is created with its first request, so starting SILVIA and leaving
+again saves nothing. Text that looks like a secret (private keys; `sk-`,
+`ghp_`, `AKIA`, `xox`, `hf_` and `AIza` tokens; `Authorization:` headers;
+`password=`, `api_key:`, `token=` and similar assignments; arguments named
+like a password, secret, token or key) is replaced with `[redacted]` before
+anything is written. The conversation in progress is not changed. This is
+pattern matching: a secret in a form it doesn't recognise is stored as
+written. `SILVIA_SESSIONS=0` turns saving off.
+
+**Resuming** (`/resume`, `--continue`, `--resume`) restores:
+- the model context: the history the live session had (finished turns with
+  their tool exchanges, interrupted ones as a short note, failed ones not at
+  all, with `/clear` and `/compact` applied where they happened), trimmed
+  from the oldest turn to `SILVIA_SESSION_RESTORE_TOKENS`. Older turns stay
+  on screen and in the file but are not sent;
+- the model choice and routing mode (a `--model` flag wins);
+- the transcript, and the tool records behind Ctrl+O.
+
+It does **not** run anything again. Stored tool calls are context the model
+can read. "Always" approvals are not restored: approval starts fresh. Subagents,
+background commands and requests that had not finished are shown as not
+running. The system prompt is built fresh (today's date, the current folder).
+If you resume in a different folder, a warning says which folder the session
+was started in.
+
+**Interrupted sessions.** If SILVIA exits or is killed mid-request (terminal
+closed, crash, power loss), the request is already saved. On the next resume,
+the unfinished turn is marked interrupted. In the TUI the request is put back
+in the input box: Enter sends it again as a new request, Ctrl+C clears it.
+Text that was streaming when the process died is not saved. Only a Ctrl+C
+interruption keeps the partial text.
+
+**Several SILVIAs at once.** Each session belongs to the process that has it
+open, recorded by process id and start time. Another SILVIA won't resume or
+delete it while that process runs, and `--continue` skips it. Once the owner
+has exited, or was killed, the session is free again. The file uses SQLite WAL
+mode with a busy timeout, so processes can write to it at the same time.
+
+**Storage format.** The schema version is in `PRAGMA user_version` (now 1). A
+file written by a newer SILVIA is refused, not changed. A file SQLite can't
+read is renamed to `sessions.db.damaged-<time>` and a new one is started.
 
 Colours are switched off when output is piped, or when `NO_COLOR=1` or
 `TERM=dumb` is set. When the console or a pipe can't show a character (a
@@ -218,7 +313,10 @@ SILVIA reads them from the environment, then from `<SILVIA_HOME>/.env`.
 | `FS_READ_ROOTS` / `FS_WRITE_ROOTS` | home + start folder | folders the file tools may use (`os.pathsep`-separated) |
 | `SEARXNG_URL` | empty | SearXNG base URL; enables `web_search` |
 | `SILVIA_SKILLS_DIR` | `<home>/.agents/skills` | user-installed skills |
-| `SILVIA_RUNTIME_DIR` | `<home>/.silvia` | tool outputs, background logs, chat history, TUI log |
+| `SILVIA_RUNTIME_DIR` | `<home>/.silvia` | tool outputs, background logs, input history, TUI log, `sessions.db` |
+| `SILVIA_SESSIONS` | `1` | `0` turns off saving chat sessions |
+| `SILVIA_SESSION_TOOL_CHARS` | `4000` | characters of each tool result kept in the saved session (`0`: none). The model's history of earlier turns keeps 600 either way |
+| `SILVIA_SESSION_RESTORE_TOKENS` | `8000` | at most this many tokens (estimate) of a resumed conversation go back into the model's context |
 | `SILVIA_LOG_LEVEL` | `INFO` | log level of the TUI log file |
 | `META_MAX_ITERATIONS` | `5` | default meta-harness iterations |
 | `SILVIA_PLAIN` | unset | force plain chat |

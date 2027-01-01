@@ -16,6 +16,9 @@ Usage:
   silvia benchmark run|compare         Benchmark suite
   silvia meta-harness run|status|promote|rollback
   silvia config show|paths             Effective settings / where files live
+  silvia --continue | -c               Continue the most recent chat session
+  silvia --resume [ID] | -r [ID]       Resume a saved session (no ID: pick one)
+  silvia sessions list|show|search|rename|export|delete   Saved chat sessions
   silvia server                        Not implemented yet: explains what exists
 
 `silvia serve` is kept as an alias of `silvia models serve`.
@@ -69,6 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--model", default=None, choices=["worker", "orchestrator"],
         help="Force a model tier (worker|orchestrator)",
     )
+    resume = p.add_mutually_exclusive_group()
+    resume.add_argument("-c", "--continue", dest="continue_session", action="store_true",
+                        help="Chat: continue the most recent session (in this folder if it has one)")
+    resume.add_argument("-r", "--resume", dest="resume", nargs="?", const="", default=None,
+                        metavar="ID", help="Chat: resume a saved session by id (or id prefix); "
+                                           "without an id, choose one from a list")
 
     subs = p.add_subparsers(dest="command", metavar="command")
 
@@ -150,6 +159,33 @@ def build_parser() -> argparse.ArgumentParser:
     config_sub.add_parser("show", help="Effective settings and the env vars that set them")
     config_sub.add_parser("paths", help="Where code, config, data and logs live")
 
+    sess_p = subs.add_parser("sessions", help="Saved chat sessions: list, show, search, rename, "
+                                              "export, delete")
+    sess_sub = sess_p.add_subparsers(dest="sessions_command", metavar="action")
+    s_list = sess_sub.add_parser("list", help="Recent sessions, newest first")
+    s_list.add_argument("--here", action="store_true", help="Only sessions started in this folder")
+    s_list.add_argument("-n", "--limit", type=int, default=20)
+    s_list.add_argument("--json", action="store_true", help="Print JSON")
+    s_show = sess_sub.add_parser("show", help="Print a session's conversation")
+    s_show.add_argument("id", help="Session id or a unique prefix (4+ characters)")
+    s_show.add_argument("--tool-output", action="store_true", help="Include stored tool output")
+    s_search = sess_sub.add_parser("search", help="Find sessions by title, folder or message text")
+    s_search.add_argument("query", nargs="+")
+    s_search.add_argument("-n", "--limit", type=int, default=20)
+    s_rename = sess_sub.add_parser("rename", help="Give a session a title")
+    s_rename.add_argument("id")
+    s_rename.add_argument("title", nargs="+")
+    s_export = sess_sub.add_parser("export", help="Write a session to a Markdown or JSON file")
+    s_export.add_argument("id")
+    s_export.add_argument("--format", choices=["md", "json"], default="md")
+    s_export.add_argument("-o", "--output", default=None,
+                          help="File to write (default: silvia-session-<id>.<format> here; - for stdout)")
+    s_export.add_argument("--tool-output", action="store_true",
+                          help="Markdown: include stored tool output")
+    s_delete = sess_sub.add_parser("delete", help="Delete a session permanently (asks first)")
+    s_delete.add_argument("id")
+    s_delete.add_argument("--yes", "-y", action="store_true", help="Don't ask for confirmation")
+
     return p
 
 
@@ -202,6 +238,9 @@ def main() -> None:
         sys.exit(2)
 
     command = args.command or "chat"
+    if (args.continue_session or args.resume is not None) and command != "chat":
+        print("silvia: --continue and --resume are for chat: silvia --continue", file=sys.stderr)
+        sys.exit(2)
 
     try:
         if command == "chat":
@@ -216,6 +255,8 @@ def main() -> None:
             sys.exit(asyncio.run(_cmd_agents(args)))
         elif command == "config":
             _cmd_config(args)
+        elif command == "sessions":
+            sys.exit(_cmd_sessions(args))
         elif command == "serve" or (command == "models" and args.models_command == "serve"):
             asyncio.run(_cmd_serve(args))
         elif command == "doctor":
@@ -440,6 +481,8 @@ def _cmd_config(args) -> None:
             ("skills", cfg.SKILLS_DIR, "SILVIA_SKILLS_DIR"),
             ("runtime data", cfg.RUNTIME_DIR, "SILVIA_RUNTIME_DIR"),
             ("TUI log", cfg.RUNTIME_DIR / "tui.log", "SILVIA_LOG_LEVEL"),
+            ("chat sessions", cfg.RUNTIME_DIR / "sessions.db",
+             "SILVIA_SESSIONS" + ("" if cfg.SESSIONS_ENABLED else ": off")),
             ("benchmark results", cfg.BENCHMARK_RESULTS_DIR, ""),
             ("meta-harness", cfg.META_HARNESS_DIR, ""),
             ("model cache", cfg._LLAMA_CACHE, "LLAMA_CACHE, managed by llama.exe"),
@@ -465,13 +508,40 @@ def _cmd_config(args) -> None:
         ("FS_WRITE_ROOTS", ";".join(str(r) for r in cfg.FS_WRITE_ROOTS)),
         ("SEARXNG_URL", cfg.SEARXNG_URL or "(not set: web search off)"),
         ("SILVIA_LOG_LEVEL", cfg.LOG_LEVEL),
+        ("SILVIA_SESSIONS", "on" if cfg.SESSIONS_ENABLED else "off"),
+        ("SILVIA_SESSION_TOOL_CHARS", cfg.SESSION_TOOL_CHARS),
+        ("SILVIA_SESSION_RESTORE_TOKENS", cfg.SESSION_RESTORE_TOKENS),
     ]
     print(f"Settings (variable = value). Set them in {cfg.ENV_FILE} or the environment:")
     for k, v in settings:
         print(f"  {k:26} {v}")
 
 
+def _session_to_open(args) -> tuple[str | None, bool]:
+    """(session id to resume, open the picker?) from --continue / --resume."""
+    if getattr(args, "continue_session", False):
+        from silvia.sessions import get_session_store
+        store = get_session_store()
+        cwd = os.getcwd()
+        for scope in (cwd, None):
+            for s in store.list(limit=20, cwd=scope):
+                if s.messages and not s.owned_by_other():
+                    return s.id, False
+        print("(no saved session to continue; starting a new one)", file=sys.stderr)
+        return None, False
+    ref = getattr(args, "resume", None)
+    if ref is None:
+        return None, False
+    return (ref, False) if ref else (None, True)
+
+
 async def _cmd_chat(args) -> None:
+    import silvia.config as cfg
+    if (getattr(args, "continue_session", False) or getattr(args, "resume", None) is not None) \
+            and not cfg.SESSIONS_ENABLED:
+        print("silvia: sessions are turned off (SILVIA_SESSIONS=0); nothing to resume", file=sys.stderr)
+        sys.exit(2)
+    ref, pick = _session_to_open(args)
     if not getattr(args, "plain", False) and not getattr(args, "stream", False):
         reason = None
         try:
@@ -480,7 +550,8 @@ async def _cmd_chat(args) -> None:
         except ImportError as e:  # prompt_toolkit / rich missing
             reason = f"interface libraries missing ({e.name}); pip install -e ."
         if reason is None:
-            await SilviaTUI(model_override=getattr(args, "model", None)).run()
+            await SilviaTUI(model_override=getattr(args, "model", None), resume=ref,
+                            pick_session=pick).run()
             return
         if not os.environ.get("SILVIA_PLAIN") and "not a terminal" not in reason:
             print(f"(plain chat: {reason})", file=sys.stderr)
@@ -489,7 +560,160 @@ async def _cmd_chat(args) -> None:
         stream=getattr(args, "stream", False),
         model_override=getattr(args, "model", None),
     )
+    session.start_recording()
+    if pick:
+        ref = _pick_session_plain()
+        if ref is None:
+            return
+    if ref:
+        if not _resume_plain(session, ref, getattr(args, "model", None)):
+            sys.exit(1)
     await session.run()
+
+
+def _pick_session_plain() -> str | None:
+    """`--resume` with no id in the line-based chat: a numbered list."""
+    from silvia.sessions import age, get_session_store
+    sessions = [s for s in get_session_store().list(limit=15) if s.messages]
+    if not sessions:
+        print("No saved sessions yet.", file=sys.stderr)
+        return None
+    for i, s in enumerate(sessions, 1):
+        print(f"  {i:2}. {s.display_title[:60]}  ({s.short_id}, {age(s.updated)}, {s.messages} messages, {s.cwd})")
+    if not stdin_is_interactive():
+        print("silvia: choose one with: silvia --resume <id>", file=sys.stderr)
+        return None
+    try:
+        answer = input("Resume which session? [number, Enter to cancel] ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if answer.isdigit() and 1 <= int(answer) <= len(sessions):
+        return sessions[int(answer) - 1].id
+    return None
+
+
+def _resume_plain(session, ref: str, cli_model: str | None) -> bool:
+    from silvia.cli import display as d
+    from silvia.sessions import SessionError
+    try:
+        restored = session.resume(ref)
+    except SessionError as e:
+        d.error(str(e))
+        return False
+    if cli_model:
+        session.set_model_override(cli_model)
+    session.intro.append(lambda: _show_resumed_plain(restored))
+    return True
+
+
+def _show_resumed_plain(restored) -> None:
+    from silvia.cli import display as d
+    info = restored.info
+    d.section(f"Resumed: {info.display_title} ({info.short_id}, {info.messages} messages)")
+    # The last few exchanges, so the conversation can be picked up.
+    shown = [e for e in restored.entries if e.kind in ("user", "assistant")][-6:]
+    for e in shown:
+        who = "You" if e.kind == "user" else "SILVIA"
+        text = " ".join(e.text.split())
+        print(f"  {who}: {text[:300]}{'...' if len(text) > 300 else ''}")
+    print()
+    d.info("Earlier tool calls are history only: nothing is run again, and approvals are not carried over.")
+    if restored.other_cwd:
+        d.warn(f"This session was started in {restored.other_cwd}; you are in {os.getcwd()}.")
+    if restored.interrupted_request:
+        d.warn(f"The last request did not finish and was not run again: {restored.interrupted_request[:200]}")
+    if restored.unfinished_subagents or restored.unfinished_tools:
+        d.warn("Work that had not finished (subagents, background commands) is not running now.")
+    print()
+
+
+def _cmd_sessions(args) -> int:  # noqa: C901 - one branch per action
+    import json
+    from pathlib import Path
+    from silvia.sessions import SessionError, age, export, get_session_store
+    action = getattr(args, "sessions_command", None) or "list"
+    try:
+        store = get_session_store()
+        if action == "list":
+            rows = [s for s in store.list(limit=args.limit if hasattr(args, "limit") else 20,
+                                          cwd=os.getcwd() if getattr(args, "here", False) else None)]
+            if getattr(args, "json", False):
+                print(json.dumps([{
+                    "id": s.id, "title": s.title, "cwd": s.cwd, "created": s.created, "updated": s.updated,
+                    "messages": s.messages, "model_override": s.model_override, "route_mode": s.route_mode,
+                    "last_model": s.last_model, "interrupted": s.interrupted,
+                    "open_elsewhere": s.owned_by_other()} for s in rows], indent=2))
+                return 0
+            _print_sessions(rows)
+            return 0
+        if action == "search":
+            q = " ".join(args.query)
+            hits = store.search(q, limit=args.limit)
+            if not hits:
+                print(f"No sessions match '{q}'.")
+                return 1
+            _print_sessions([s for s, _ in hits], {s.id: snip for s, snip in hits})
+            return 0
+        if action == "show":
+            s = store.get(args.id)
+            print(export.to_markdown(s, store.entries(s.id), tool_output=args.tool_output), end="")
+            return 0
+        if action == "rename":
+            s = store.rename(args.id, " ".join(args.title))
+            print(f"Renamed {s.short_id}: {s.title}")
+            return 0
+        if action == "export":
+            s = store.get(args.id)
+            entries = store.entries(s.id)
+            text = (export.to_json(s, entries) if args.format == "json"
+                    else export.to_markdown(s, entries, tool_output=args.tool_output))
+            if args.output == "-":
+                print(text, end="")
+                return 0
+            path = Path(args.output or f"silvia-session-{s.short_id}.{args.format}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            print(f"Exported {s.messages} messages to {path.resolve()}")
+            return 0
+        if action == "delete":
+            s = store.get(args.id)
+            if not args.yes:
+                if not stdin_is_interactive():
+                    print("silvia: deleting needs confirmation: add --yes", file=sys.stderr)
+                    return 2
+                answer = input(f"Delete session {s.short_id} '{s.display_title}' ({s.messages} messages, "
+                               f"{age(s.updated)})? This cannot be undone. [y/N] ").strip().lower()
+                if answer not in ("y", "yes"):
+                    print("Not deleted.")
+                    return 1
+            store.delete(s.id)
+            print(f"Deleted session {s.short_id}.")
+            return 0
+    except SessionError as e:
+        print(f"silvia: {e}", file=sys.stderr)
+        return 1
+    print(f"silvia: unknown sessions action {action}", file=sys.stderr)
+    return 2
+
+
+def _print_sessions(rows, snippets: dict | None = None) -> None:
+    from silvia.sessions import age
+    if not rows:
+        print("No saved sessions yet. Chat conversations are saved from their first request.")
+        return
+    for s in rows:
+        flags = []
+        if s.owned_by_other():
+            flags.append("open in another SILVIA")
+        elif s.interrupted:
+            flags.append("interrupted")
+        model = s.last_model or s.last_role or "-"
+        print(f"{s.short_id}  {age(s.updated):>11}  {s.messages:>4} msg{'s' if s.messages != 1 else ' '}  "
+              f"{model[:24]:<24}  "
+              f"{s.display_title[:50]}{'  [' + ', '.join(flags) + ']' if flags else ''}")
+        print(f"{'':10}{s.cwd}")
+        if snippets and snippets.get(s.id):
+            print(f"{'':10}match: {snippets[s.id]}")
 
 
 async def _cmd_serve(args) -> None:

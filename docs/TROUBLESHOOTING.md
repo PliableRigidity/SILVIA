@@ -31,7 +31,11 @@ silvia config show # effective settings
 | `web_search` is missing | `SEARXNG_URL` not set | set it to a SearXNG instance |
 | WSL: models offline | servers run on Windows | with mirrored networking `127.0.0.1` works; otherwise set `LLAMACPP_WORKER_URL` / `POLYSTRATA_BASE_URL` to the Windows host |
 | Can't select text with the mouse in the TUI | the mouse wheel is captured to scroll the transcript | Shift+drag selects in most terminals (Windows Terminal, iTerm2, GNOME Terminal); or set `SILVIA_TUI_MOUSE=0` |
-| The conversation is gone from the terminal after exit | the TUI runs on the alternate screen and restores the shell's screen on exit | expected; use `silvia chat --plain` to keep output in the terminal's scrollback |
+| The conversation is gone from the terminal after exit | the TUI runs on the alternate screen and restores the shell's screen on exit | it is saved: `silvia --continue` brings it back, `silvia sessions show <id>` prints it. `silvia chat --plain` keeps output in the terminal's scrollback |
+| "session … is open in another SILVIA (pid N)" | that session is open in another running SILVIA | close it there, or resume a different one. A SILVIA that was killed or crashed does not block: its sessions are free again |
+| A resumed session says the last request did not finish | SILVIA exited or was killed during that request | nothing was run again. The request is in the input box: Enter sends it, Ctrl+C clears it |
+| The model doesn't remember the start of a long resumed session | only the newest turns up to `SILVIA_SESSION_RESTORE_TOKENS` (8000) go back into the model's context | raise the setting (the worker's window is 16k), or repeat what matters |
+| Don't want conversations saved | saving is on by default | `SILVIA_SESSIONS=0`. Delete a saved one with `silvia sessions delete <id>`, or all of them with the `.silvia\sessions.db*` files |
 | Something went wrong in the TUI and nothing was printed | the TUI logs to a file, not the screen | `.silvia\tui.log` |
 | `skills import` says a skill "is already installed" | a skill with that name is in the skills folder | `silvia skills import <source> --force` replaces it |
 
@@ -76,15 +80,30 @@ correctness or safety.
     cause false denials.
 13. `web_fetch` blocks only some private address ranges.
 14. The permission audit list is in memory only.
+15. ⚠ Saved sessions (`.silvia\sessions.db`) are an unencrypted local file.
+    Secrets are redacted by pattern only (see
+    [SECURITY.md](SECURITY.md#known-limitations)).
+
+**Sessions**
+
+16. When SILVIA is killed mid-reply, the text streamed so far is lost: only
+    the request and the finished tool calls are on disk. A Ctrl+C
+    interruption keeps the partial text.
+17. Resuming doesn't put back the folder the session was started in. It
+    warns instead, and the system prompt names the current folder.
+18. The session picker and `/resume` were tested live through a pipe-driven
+    terminal and in the app's Terminal panel (`silvia --resume`). Keyboard
+    use of the picker in a separate Windows Terminal window was not tested by
+    hand.
 
 **Quality**
 
-15. The 8B worker varies between runs at temperature 0. This checkpoint's
+19. The 8B worker varies between runs at temperature 0. This checkpoint's
     single worker run scored 32/36 (BM-016, BM-041, BM-051, BM-091 failed).
     Re-running those four on the committed and the new code gave identical
     results, so this is variance, not a regression. See
     [BENCHMARKING.md](BENCHMARKING.md#results-on-record).
-16. Test isolation: module-level singletons (`silvia.cli.session`'s model
+20. Test isolation: module-level singletons (`silvia.cli.session`'s model
     manager, the permission engine) can carry one test's stubs or roots into
     the next (see [DEVELOPMENT.md](DEVELOPMENT.md#tests)).
 

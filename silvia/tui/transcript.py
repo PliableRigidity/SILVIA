@@ -37,6 +37,10 @@ class Transcript(UIControl):
     def append(self, item: Any) -> None:
         self.items.append(item)
 
+    def clear(self) -> None:
+        """Empty the view (a new or resumed session starts a fresh screen)."""
+        self.items, self._lines, self._rendered, self.offset = [], [], 0, 0
+
     def lines(self, width: int) -> list[list[tuple[str, str]]]:
         if width != self._width:
             self._width, self._lines, self._rendered = width, [], 0

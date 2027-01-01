@@ -125,6 +125,19 @@ RUNTIME_DIR     = Path(os.getenv("SILVIA_RUNTIME_DIR", str(_ROOT / ".silvia")))
 TOOL_OUTPUT_DIR = RUNTIME_DIR / "tool-output"
 BACKGROUND_DIR  = RUNTIME_DIR / "background"
 
+# ── Sessions ───────────────────────────────────────────────────────────────────
+# Chat conversations are saved as they happen to RUNTIME_DIR/sessions.db
+# (resume with `silvia --continue`, `silvia --resume` or /resume). Secrets that
+# look like keys, tokens or passwords are replaced with [redacted] before
+# anything is written. SILVIA_SESSIONS=0 turns saving off.
+SESSIONS_ENABLED       = os.getenv("SILVIA_SESSIONS", "1").strip().lower() not in ("0", "false", "no", "off")
+# Tool output kept per call for the record (0 = keep none; the model's own
+# history of earlier turns keeps 600 characters either way).
+SESSION_TOOL_CHARS     = int(os.getenv("SILVIA_SESSION_TOOL_CHARS", "4000"))
+# At most this many tokens (estimate) of a resumed conversation go back into
+# the model's context; older turns stay stored and visible but are not sent.
+SESSION_RESTORE_TOKENS = int(os.getenv("SILVIA_SESSION_RESTORE_TOKENS", "8000"))
+
 # ── Logging ────────────────────────────────────────────────────────────────────
 # The TUI logs to RUNTIME_DIR/tui.log at this level; the plain CLI logs
 # warnings to stderr.

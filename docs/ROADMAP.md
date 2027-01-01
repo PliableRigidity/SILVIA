@@ -42,6 +42,7 @@ flowchart LR
 | Interactive TUI, full screen (scrollable transcript, streaming, tool/subagent activity, status bar, slash commands, approvals) | ✅ | Windows Terminal and PowerShell (ConPTY) tested live; Linux and SSH 🔍 |
 | Plain-chat fallback, `python -m silvia`, a system-wide `silvia` command | ✅ | |
 | Event bus decoupling the UI | ✅ | |
+| Persistent sessions (SQLite): incremental saving, resume, picker, search, rename, export, delete, crash recovery, redaction | ✅ | `test_sessions.py`; live restart test with real models |
 | Benchmark: 36 tasks, behavioural grading, metrics, compare | ✅ | worker 70/72 (Dec 31), 32/36 single run at this checkpoint (variance) |
 | Documentation checkpoint | ✅ | this docs set |
 
@@ -86,6 +87,7 @@ gains (see [OPENCODE_HARNESS_COMPARISON.md](../OPENCODE_HARNESS_COMPARISON.md)).
 | Item | Status |
 |---|---|
 | Within-session history with tool exchanges, trimming, `/compact` | ✅ |
+| Saved conversations, resumable across restarts (`silvia/sessions`) | ✅ |
 | Memory across sessions (projects, decisions, user preferences) | 📋 |
 | Learning skills from successful task traces, with human review before a skill is saved | 📋 |
 | Retrieval of relevant memory and skills per request within the worker's 16k budget | 📋 |

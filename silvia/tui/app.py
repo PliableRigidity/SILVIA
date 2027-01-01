@@ -26,7 +26,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
@@ -66,15 +66,32 @@ class Selector:
     future: asyncio.Future | None = None
     opened: float = field(default_factory=time.monotonic)
     guard_s: float = 0.0                    # ignore keys right after opening
+    # A searchable list: typing filters it (search(query) gives the options).
+    search: Callable[[str], list[tuple[str, str]]] | None = None
+    query: str = ""
+    visible: int = 0                        # rows of options shown (0 = all)
+    on_tab: Callable[[], None] | None = None
+    hint: str = ""
 
     def ready(self) -> bool:
         return time.monotonic() - self.opened >= self.guard_s
+
+    def refilter(self) -> None:
+        if self.search:
+            self.options = self.search(self.query)
+            self.index = 0
+
+    def move(self, n: int) -> None:
+        if self.options:
+            self.index = max(0, min(len(self.options) - 1, self.index + n)) if abs(n) > 1 else (
+                (self.index + n) % len(self.options))
 
 
 class SilviaTUI:
     LIVE_MAX_FRACTION = 0.45
 
-    def __init__(self, *, model_override: str | None = None) -> None:
+    def __init__(self, *, model_override: str | None = None, resume: str | None = None,
+                 pick_session: bool = False) -> None:
         from silvia import config as cfg
         from silvia.cli.session import Conversation
         self.cfg = cfg
@@ -91,6 +108,10 @@ class SilviaTUI:
         self._md_cache: tuple[tuple, str] = ((), "")
         self._unsubscribe = None
         self.app: Application | None = None
+        self.input_buffer: Buffer | None = None
+        self._cli_model = model_override
+        self._resume_ref = resume           # --continue / --resume <id>
+        self._pick_session = pick_session   # --resume without an id
 
     # ── Setup ─────────────────────────────────────────────────────────────────
 
@@ -311,15 +332,24 @@ class SilviaTUI:
     # ── Selector (approvals and menus) ────────────────────────────────────────
 
     async def select(self, title: str, options: list[tuple[str, str]], *, default: str | None = None,
-                     body: list[Any] | None = None, guard_s: float = 0.0):
-        """Show a menu above the input; returns the chosen value, or None on Esc."""
+                     body: list[Any] | None = None, guard_s: float = 0.0,
+                     search: Callable[[str], list[tuple[str, str]]] | None = None, query: str = "",
+                     visible: int = 0, on_tab: Callable[[], None] | None = None, hint: str = ""):
+        """Show a menu above the input; returns the chosen value, or None on Esc.
+
+        With ``search``, typing filters the list (``search(query)`` returns the
+        options) and ``visible`` rows are shown at a time. A label may have
+        more than one line: the rest are shown dimmed under the first."""
         if self.app is None:
             return None
         while self._selector is not None:          # one at a time
             await asyncio.sleep(0.05)
+        if search is not None:
+            options = search(query)
         idx = next((i for i, (v, _) in enumerate(options) if v == default), 0)
         sel = Selector(title, options, body or [], idx, asyncio.get_running_loop().create_future(),
-                       guard_s=guard_s)
+                       guard_s=guard_s, search=search, query=query, visible=visible,
+                       on_tab=on_tab, hint=hint)
         self._selector = sel
         self.app.invalidate()
         try:
@@ -336,11 +366,32 @@ class SilviaTUI:
         for b in sel.body:
             style, line = b if isinstance(b, tuple) else ("class:sel.body", b)
             frags.append((style, "  " + line + "\n"))
-        for i, (_, label) in enumerate(sel.options):
+        if sel.search is not None:
+            frags.append(("class:sel.body", "  search: "))
+            frags.append(("class:sel.cmd", sel.query))
+            frags.append(("class:sel.hint", "_\n" if sel.query else "_  (type to filter)\n"))
+        first, last = 0, len(sel.options)
+        if sel.visible and last > sel.visible:
+            first = max(0, min(sel.index - sel.visible // 2, last - sel.visible))
+            last = first + sel.visible
+        if first:
+            frags.append(("class:sel.hint", f"    {G.up} {first} more\n"))
+        for i in range(first, last):
+            label = sel.options[i][1]
             on = i == sel.index
+            head, *rest = label.split("\n")
             frags.append(("class:sel.on" if on else "class:sel.off",
-                          f"{G.prompt if on else '  '}{label}\n"))
-        frags.append(("class:sel.hint", f"  Up/Down choose {G.sep} Enter confirm {G.sep} Esc cancel"))
+                          f"{G.prompt if on else '  '}{head}\n"))
+            for line in rest:
+                frags.append(("class:sel.hint", f"    {line}\n"))
+        if last < len(sel.options):
+            frags.append(("class:sel.hint", f"    {G.down} {len(sel.options) - last} more\n"))
+        if not sel.options:
+            frags.append(("class:sel.body", "  (nothing matches)\n"))
+        keys = f"  Up/Down choose {G.sep} Enter confirm {G.sep} Esc cancel"
+        if sel.hint:
+            keys += f" {G.sep} {sel.hint}"
+        frags.append(("class:sel.hint", keys))
         return FormattedText(frags)
 
     def _resolve(self, value) -> None:
@@ -398,6 +449,36 @@ class SilviaTUI:
             return await fut
         finally:
             self._ask = None
+
+    # ── Sessions ──────────────────────────────────────────────────────────────
+
+    def new_screen(self, *items) -> None:
+        """Start the transcript again: startup block, then ``items``."""
+        self.transcript.clear()
+        self.state.tools.clear()
+        self.state.subagents.clear()
+        self.state.ctx_used = 0
+        self.print(self.startup_renderable(), BLANK, *items)
+
+    def resume_session(self, ref: str, *, keep_cli_model: bool = False) -> bool:
+        """Open a saved session: its conversation is drawn again and the model
+        continues from it. Nothing from it is run again."""
+        from silvia.sessions import SessionError
+        from .replay import replay
+        try:
+            restored = self.conv.resume(ref)
+        except SessionError as e:
+            self.print(r.error_line(str(e)))
+            return False
+        if keep_cli_model and self._cli_model:
+            self.conv.set_model_override(self._cli_model)   # --model wins over the saved choice
+        items, tools = replay(restored.entries)
+        self.new_screen(*items, BLANK, r.resumed_block(restored, self.conv))
+        self.state.tools.extend(tools)
+        if restored.interrupted_request and self.input_buffer is not None and not self.input_buffer.text:
+            self.input_buffer.text = restored.interrupted_request
+            self.input_buffer.cursor_position = len(restored.interrupted_request)
+        return True
 
     # ── Input handling ────────────────────────────────────────────────────────
 
@@ -506,21 +587,43 @@ class SilviaTUI:
         kb = KeyBindings()
         selecting = Condition(lambda: self._selector is not None)
 
+        searching = Condition(lambda: self._selector is not None and self._selector.search is not None)
+
         @kb.add("up", filter=selecting, eager=True)
         def _(e):
-            s = self._selector
-            s.index = (s.index - 1) % len(s.options)
+            self._selector.move(-1)
 
         @kb.add("down", filter=selecting, eager=True)
         def _(e):
-            s = self._selector
-            s.index = (s.index + 1) % len(s.options)
+            self._selector.move(1)
+
+        @kb.add("pageup", filter=selecting, eager=True)
+        def _(e):
+            self._selector.move(-max(2, self._selector.visible or 10))
+
+        @kb.add("pagedown", filter=selecting, eager=True)
+        def _(e):
+            self._selector.move(max(2, self._selector.visible or 10))
 
         @kb.add("enter", filter=selecting, eager=True)
         def _(e):
             s = self._selector
-            if s.ready():
+            if s.ready() and s.options:
                 self._resolve(s.options[s.index][0])
+
+        @kb.add("backspace", filter=searching, eager=True)
+        def _(e):
+            s = self._selector
+            if s.query:
+                s.query = s.query[:-1]
+                s.refilter()
+
+        @kb.add("tab", filter=searching, eager=True)
+        def _(e):
+            s = self._selector
+            if s.on_tab:
+                s.on_tab()
+                s.refilter()
 
         @kb.add("escape", filter=selecting, eager=True)
         @kb.add("c-c", filter=selecting, eager=True)
@@ -529,7 +632,12 @@ class SilviaTUI:
 
         @kb.add("<any>", filter=selecting, eager=True)
         def _(e):
-            pass  # typing doesn't leak into the input while a menu is open
+            # Typing doesn't leak into the input while a menu is open; in a
+            # searchable list it goes into the search.
+            s = self._selector
+            if s.search is not None and len(e.data) == 1 and e.data.isprintable():
+                s.query += e.data
+                s.refilter()
 
         @kb.add("enter", filter=~selecting & has_completions)
         def _(e):
@@ -619,6 +727,7 @@ class SilviaTUI:
         search = SearchToolbar(ignore_case=True)
         buf = Buffer(multiline=True, history=history, completer=cmds.SlashCompleter(),
                      complete_while_typing=True, name="input")
+        self.input_buffer = buf
         prompt_width = len(G.prompt)
 
         def prefix(lineno, wrap_count):
@@ -701,6 +810,11 @@ class SilviaTUI:
         perm = get_permission_engine()
         perm.set_approver(self.approve)
         set_user_asker(self.ask_user)
+        self.conv.start_recording()
+        if self._resume_ref:
+            self.resume_session(self._resume_ref, keep_cli_model=True)
+        if self._pick_session:
+            asyncio.ensure_future(self._run_command(cmds.lookup("resume"), ""))
         try:
             await app.run_async()
         except (EOFError, KeyboardInterrupt, OSError) as e:
@@ -713,6 +827,7 @@ class SilviaTUI:
                 except BaseException:
                     pass
             self._unsubscribe()
+            self.conv.stop_recording()
             perm.set_approver(None)
             set_user_asker(None)
             await self.conv._mm.close_all()
