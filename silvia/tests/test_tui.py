@@ -370,12 +370,10 @@ def test_chat_has_plain_flag():
 def tui(tmp_path, monkeypatch):
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
-    from silvia.tui import render
     from silvia.tui.app import SilviaTUI
     import silvia.config as cfg
     monkeypatch.setattr(cfg, "RUNTIME_DIR", tmp_path)
     t = SilviaTUI()
-    t.console = render.make_console(file=io.StringIO(), width=100)
     t.log_path = tmp_path / "tui.log"
 
     async def no_models():
@@ -499,7 +497,7 @@ def test_unknown_command_is_reported_not_sent_to_the_model(tui):
         await asyncio.wait_for(app_task, 5)
     run(go())
     assert sent == []
-    assert "unknown command /frobnicate" in tui.console.file.getvalue()
+    assert "unknown command /frobnicate" in tui.transcript_text()
 
 
 # ── Command handlers render without errors ────────────────────────────────────
@@ -561,3 +559,144 @@ def test_bracketed_text_is_printed_literally(tmp_path):
     t.add_row("find [/x] in [bold]files")
     app.print(t, render.info_line("path C:\\a\\[b]"))
     assert "[/x]" in app.out.getvalue() and "[b]" in app.out.getvalue()
+
+
+# ── Full-screen layout: transcript viewport and terminal restoration ─────────
+
+def _tx(n=0):
+    from silvia.tui.transcript import Transcript
+    t = Transcript(lambda item, width: str(item)[:width])
+    for i in range(n):
+        t.append(f"line {i}")
+    return t
+
+
+def _shown(t, width=40, height=5):
+    c = t.create_content(width, height)
+    return ["".join(s for _, s in c.get_line(i)) for i in range(c.line_count)]
+
+
+def test_transcript_starts_at_the_top_and_follows_new_output():
+    t = _tx(2)
+    assert _shown(t) == ["line 0", "line 1"]           # short: top-aligned, no padding
+    for i in range(2, 9):
+        t.append(f"line {i}")
+    assert _shown(t) == [f"line {i}" for i in range(4, 9)]   # newest lines in view
+
+
+def test_scrolled_transcript_stays_put_while_output_arrives():
+    t = _tx(20)
+    _shown(t)
+    t.page(1)                                           # up by height - 2 = 3 lines
+    before = _shown(t)
+    assert before[-1] == "line 16" and t.offset == 3
+    t.append("new 1")
+    t.append("new 2")
+    assert _shown(t) == before                          # same lines, not pushed away
+    assert t.offset == 5
+    t.to_bottom()
+    assert _shown(t)[-1] == "new 2"
+    t.to_top()
+    assert _shown(t)[0] == "line 0" and t.hidden_above == 0
+    t.scroll(1000)                                      # clamped, never past the top
+    assert _shown(t)[0] == "line 0"
+
+
+def test_transcript_rerenders_at_the_new_width_on_resize():
+    widths = []
+    from silvia.tui.transcript import Transcript
+    t = Transcript(lambda item, width: (widths.append(width), "x" * width)[1])
+    t.append("a")
+    _shown(t, width=30)
+    _shown(t, width=30)                                 # cached: not rendered again
+    assert widths == [30]
+    assert _shown(t, width=50) == ["x" * 50]
+    assert widths == [30, 50]
+
+
+def test_mouse_wheel_scrolls_the_transcript():
+    from prompt_toolkit.data_structures import Point
+    from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+    t = _tx(30)
+    _shown(t)
+    up = MouseEvent(Point(0, 0), MouseEventType.SCROLL_UP, MouseButton.NONE, frozenset())
+    down = MouseEvent(Point(0, 0), MouseEventType.SCROLL_DOWN, MouseButton.NONE, frozenset())
+    assert t.mouse_handler(up) is None and t.offset == t.WHEEL_LINES
+    t.mouse_handler(down)
+    assert t.offset == 0
+
+
+class _Tty(io.StringIO):
+    encoding = "utf-8"
+
+    def isatty(self):
+        return True
+
+
+def _vt100(size):
+    from prompt_toolkit.output.vt100 import Vt100_Output
+    out = _Tty()
+    return out, Vt100_Output(out, lambda: size[0], term="xterm-256color")
+
+
+def test_full_screen_takes_the_viewport_and_restores_the_terminal(tui):
+    from prompt_toolkit.data_structures import Size
+    size = [Size(rows=24, columns=80)]
+    raw, output = _vt100(size)
+
+    async def go():
+        app_task = asyncio.ensure_future(tui.run(input=tui._test_input, output=output))
+        await _until(lambda: tui.app and tui.app.is_running)
+        await asyncio.sleep(0.2)
+        assert tui.app.full_screen
+        first = tui.app.renderer._last_screen
+        assert first.height == 24                       # fills the terminal
+        rows = ["".join(first.data_buffer[y][x].char for x in range(80)) for y in range(24)]
+        assert rows[0].startswith("SILVIA")             # startup block at the top
+        assert "ready" in rows[23]                      # status bar on the last row
+        assert rows[21].lstrip().startswith(G_prompt()) # input just above it
+        size[0] = Size(rows=30, columns=100)            # resize
+        tui.app._on_resize()
+        await asyncio.sleep(0.2)
+        assert tui.app.renderer._last_screen.height == 30
+        assert tui.transcript._width == 100             # re-rendered at the new width
+        tui._test_input.send_text("\x04")               # Ctrl+D on an empty line
+        await asyncio.wait_for(app_task, 5)
+    run(go())
+    s = raw.getvalue()
+    assert "\x1b[?1049h" in s                           # entered the alternate screen
+    tail = s[s.rindex("\x1b[?1049h"):]
+    assert "\x1b[?1049l" in tail                        # and left it on exit
+    assert tail.rindex("\x1b[?25h") > tail.rindex("\x1b[?25l")   # cursor shown again
+
+
+def G_prompt():
+    from silvia.tui.render import G
+    return G.prompt.strip()
+
+
+def test_output_while_scrolled_up_shows_the_newer_lines_indicator(tui):
+    from prompt_toolkit.data_structures import Size
+    size = [Size(rows=20, columns=80)]
+    raw, output = _vt100(size)
+
+    async def go():
+        app_task = asyncio.ensure_future(tui.run(input=tui._test_input, output=output))
+        await _until(lambda: tui.app and tui.app.is_running)
+        for i in range(60):
+            tui.print(f"message {i}")
+        await asyncio.sleep(0.15)
+        tui._test_input.send_text("\x1b[5~")            # PageUp
+        await asyncio.sleep(0.15)
+        assert tui.transcript.offset > 0
+        screen = tui.app.renderer._last_screen
+        text = "\n".join("".join(screen.data_buffer[y][x].char for x in range(80))
+                         for y in range(screen.height))
+        assert "newer line" in text
+        assert "message 59" not in text
+        tui._test_input.send_text("\x1b[1;5F")          # Ctrl+End
+        await asyncio.sleep(0.15)
+        assert tui.transcript.offset == 0
+        tui._test_input.send_text("\x04")
+        await asyncio.wait_for(app_task, 5)
+    run(go())

@@ -59,6 +59,7 @@ class Glyphs:
         self.agent = "◆" if fancy else "#"
         self.arrow = "→" if fancy else "->"
         self.up = "↑" if fancy else "^"
+        self.down = "↓" if fancy else "v"
         self.bar = "│" if fancy else "|"
         self.sep = "·" if fancy else "|"
         self.ellipsis = "…" if fancy else "~"

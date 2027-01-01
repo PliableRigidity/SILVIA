@@ -294,7 +294,7 @@ flowchart TB
 | Configuration | `silvia/config.py` | 134 | Every setting, from the environment or `<SILVIA_HOME>/.env` | read at call time by everything |
 | Event bus | `silvia/events.py` | 89 | In-process publish/subscribe; tags events with a `source` (main or a subagent id) | core → TUI |
 | CLI | `silvia/cli/` | 1,489 | argparse commands, `Conversation`, plain REPL, approval prompts | router, harness, model manager |
-| TUI | `silvia/tui/` | 1,475 | interactive interface: live area, status bar, slash commands, approval menu | `Conversation`, event bus |
+| TUI | `silvia/tui/` | 1,613 | full-screen interactive interface: scrollable transcript, live area, status bar, slash commands, approval menu | `Conversation`, event bus |
 | Orchestration | `silvia/orchestration/` | 1,094 | the agent loop, subagents, session facts, the task record | models, tools |
 | Routing | `silvia/routing/` | 186 | classify requests: DIRECT, WORKER, ORCHESTRATOR | router model (optional) |
 | Inference | `silvia/inference/` | 822 | the model registry, the manager and the clients; streaming | local HTTP servers |
@@ -365,6 +365,7 @@ flowchart LR
     tui_app --> tui_state["tui/state.py"] --> events
     tui_app --> tui_render["tui/render.py"]
     tui_app --> tui_cmds["tui/commands.py"]
+    tui_app --> tui_tx["tui/transcript.py"]
     session --> router["routing/router.py"]
     session --> harness["orchestration/harness.py"]
     session --> context["orchestration/context.py"]
@@ -633,7 +634,7 @@ flowchart LR
     BUS --> ST["LiveState<br/>tui/state.py"]
     ST --> LIVE["live area:<br/>streaming text, running tools,<br/>subagents"]
     ST --> BAR["status bar:<br/>tier, route, ctx used/limit, state"]
-    ST --> SB["scrollback:<br/>finished items via Rich"]
+    ST --> SB["transcript:<br/>finished items via Rich,<br/>scrollable inside SILVIA"]
     IN["input box<br/>multi-line, history, completion"] --> C
     APPROVER["approval menu"] <--> P
 ```
@@ -1165,34 +1166,60 @@ Every command, option and exit code: [CLI_REFERENCE.md](CLI_REFERENCE.md).
 terminal. Otherwise it falls back to a plain line-based chat, as it does with
 `--plain`, `SILVIA_PLAIN` or `TERM=dumb`.
 
+The TUI is a **full-screen** terminal application: one persistent
+prompt_toolkit `Application(full_screen=True)`.
+- It takes over the current terminal's viewport (the alternate screen buffer
+  where there is one) and fills it.
+- It follows resizes. prompt_toolkit re-lays out, and the transcript
+  re-renders its items at the new width.
+- On exit it gives back the shell's screen as it was.
+
+Top to bottom, the layout is:
+1. the transcript: the startup block, then finished messages, tool lines and
+   replies. It scrolls with PgUp/PgDn, Ctrl+Home/End and the mouse wheel, and
+   follows new output unless the user has scrolled up;
+2. the live area: streaming text, thinking, running tools and subagents;
+3. the approval or menu selector;
+4. the input editor;
+5. the status bar.
+
 **How these screenshots were made.** They are genuine captures of the real
-TUI, not mock-ups. A headless driver fed keystrokes into `SilviaTUI` through a
-pipe and recorded the text its own Rich console printed, exported as SVG. The
-input box and status bar were read from prompt_toolkit's last rendered screen
-as plain characters, below the dashed rule. The model servers were **offline**
-when these were captured, which the startup table shows.
+TUI, not mock-ups.
+- A headless driver ran `SilviaTUI` at a fixed 110×32 terminal size against
+  the **live** models, typing through a pipe.
+- It then converted prompt_toolkit's last rendered screen, cell by cell with
+  its resolved colours, into SVG through Rich.
+- The account name in absolute paths was replaced with `~`.
+- The captures were taken on 2027-01-01, after the full-screen change.
 
-![Startup screen and /help](assets/tui_startup_help.svg)
+![Full-screen startup](assets/tui_fullscreen_startup.svg)
 
-*Startup: model table with engines, endpoints and real context sizes when
-online; then `/help`.*
+*Startup: the model table (engines, endpoints, real context sizes) at the top,
+the input and the status bar anchored at the bottom, empty space in between
+for the conversation.*
 
-![/agents](assets/tui_agents.svg)
+![A turn with a tool call](assets/tui_fullscreen_turn.svg)
 
-*`/agents`: subagent profiles with tool counts and budgets; this session's
-runs would be listed below.*
+*A real worker turn: the routing line, one `list_directory` call with its
+result size, and the reply. The status bar shows the context the server
+reported (3.7k of 16.4k tokens).*
 
-![/tools](assets/tui_tools.svg)
+![Approval before a command runs](assets/tui_fullscreen_approval.svg)
 
-*`/tools`: the tools the current tier can use.*
+*The worker asked to run `git status`. The approval menu shows the exact
+command and its working directory, and the status bar says "waiting for you".*
 
-![/status and /config](assets/tui_status.svg)
+![/agents after a declined command](assets/tui_fullscreen_agents.svg)
 
-*`/status` re-checks the servers; `/config` shows the effective settings.
-The user's home folder in these paths was replaced with `~` after capture.*
+*The command was declined (Esc). The decline is reported to the model, which
+asked what to do instead. Then `/agents` listed the subagent profiles.*
 
-**A live turn** (verbatim transcript). This was captured 2027-01-01 with the
-same headless driver against the **live** worker, during the documentation
+In the capture above the worker counted the 15 .md files correctly. Earlier
+the same day, a headless run of the previous (inline) interface gave the
+transcript below, in which it miscounted. Both are real.
+
+**A live turn** (verbatim transcript, previous inline interface). This was
+captured 2027-01-01 against the **live** worker, during the documentation
 checkpoint. The scrollback is shown as plain text; the last two lines are the
 input box and status bar after the turn.
 
@@ -1355,9 +1382,9 @@ decision → advantages → limitations → future.
 |---|---|
 | **Context** | The previous generation's web and voice stack was large, and its latency and failures were hard to attribute. |
 | **Alternatives** | A web UI (the CMD-CTR frontend); voice first; an IDE extension. |
-| **Decision** | CLI plus TUI, as a presentation layer over an event bus, with a plain fallback. |
+| **Decision** | CLI plus a full-screen TUI (in the manner of Claude Code and Pi, with its own look), as a presentation layer over an event bus, with a plain fallback. |
 | **Advantages** | Fast to build and test (the TUI is driven headlessly in tests). It works over SSH. Other front ends can subscribe to the same events. |
-| **Limitations** | Terminal quirks: the Esc delay, glyph support, and typeahead before start-up. The TUI is not yet tested in Windows Terminal, over SSH or on native Linux. |
+| **Limitations** | Terminal quirks: the Esc delay, glyph support, and typeahead before start-up. The full-screen TUI hides the session from the terminal's own scrollback after exit (`--plain` keeps it), and with mouse scrolling on, text selection needs Shift+drag. It is not yet tested over SSH or on native Linux. |
 | **Future** | Other front ends (web, voice) on the same event bus (Phase 2/6). |
 
 ---
@@ -1368,7 +1395,7 @@ decision → advantages → limitations → future.
 
 ```mermaid
 flowchart LR
-    U["Unit tests<br/>235 · no models · ~15 s"] --> I["Integration tests<br/>scripted models, pipe-driven TUI,<br/>HTTP mock transport"]
+    U["Unit tests<br/>241 · no models · ~15 s"] --> I["Integration tests<br/>scripted models, pipe-driven TUI,<br/>HTTP mock transport"]
     I --> L["Live checks<br/>status, doctor, run --json,<br/>headless TUI turn"]
     L --> B["Benchmark<br/>36 tasks × real models,<br/>temperature 0, repeats"]
     B --> C["Comparison<br/>frozen snapshots, same tree,<br/>per-task traces"]
@@ -1384,7 +1411,7 @@ flowchart LR
 | File | Tests | Covers |
 |---|---|---|
 | `test_harness_reliability.py` | 43 | reply endings, budgets, escalation, retries, overflow, trimming, tool scope (scripted models) |
-| `test_tui.py` | 40 | event bus, stream assembly, harness events, LiveState, slash commands, approvals, plain fallback, the app through a pipe |
+| `test_tui.py` | 46 | event bus, stream assembly, harness events, LiveState, slash commands, approvals, plain fallback, the app through a pipe, the full-screen transcript (follow, scroll, resize, wheel), alternate screen and terminal restoration |
 | `test_cli_regressions.py` | 35 | regressions found in manual testing: approvals, unrequested files, prompt leaks |
 | `test_cli_commands.py` | 24 | CLI commands |
 | `test_skills.py` | 23 | parsing, search, persistent install, name safety, `--force`, exit codes |
@@ -1393,7 +1420,7 @@ flowchart LR
 | `test_inference.py` | 15 | messages, registry, model manager, availability |
 | `test_agent_manager.py` | 12 | lifecycle, limits, session facts in subagent prompts |
 | `test_permissions.py` | 11 | roots, credential files, the dangerous-command block |
-| **Total** | **235** | all pass (2027-01-01) |
+| **Total** | **241** | all pass (2027-01-01) |
 
 The separate CMD-CTR backend has 377 tests, which also all pass.
 
@@ -1537,8 +1564,9 @@ baseline's 60 is not.
 | | Install from git | 🟢 not exercised with a real repository |
 | | Adapters for other agents' formats | 📋 |
 | **Interface** | CLI commands | ✅ |
-| | TUI (Windows console, WSL pty) | ✅ |
-| | TUI in Windows Terminal, over SSH, native Linux | 🟢 not tested |
+| | Full-screen TUI in Windows Terminal and PowerShell (ConPTY): startup, streaming, Ctrl+C, scrollback, restore on exit | ✅ tested live |
+| | Live window resize, mouse wheel | 🟢 automated tests only |
+| | Full-screen TUI over SSH, on Linux and macOS | 🟢 not tested |
 | | System-wide command (Windows) | ✅; Linux script 🟢 |
 | | `silvia server` background service | 📋 (placeholder exits 2) |
 | **Evaluation** | Benchmark, metrics, compare | ✅ |
@@ -1683,7 +1711,7 @@ silvia                          # interactive interface
 ### 13.3 Reproduce the results
 
 ```powershell
-.venv\Scripts\python -m pytest silvia/tests -q           # 235 tests, no models needed
+.venv\Scripts\python -m pytest silvia/tests -q           # 241 tests, no models needed
 $env:SILVIA_TEMPERATURE = "0"
 silvia --model worker benchmark run --repeat 2 --label repro
 silvia benchmark compare repro <another-label>
@@ -1783,9 +1811,9 @@ This is a living record. When SILVIA changes:
 2. **Add measurements only with a source:** a recorded benchmark file, a
    comparison record, or a command and its output. Never estimate.
 3. **Re-capture the screenshots** if the interface changes. The headless
-   capture method is described in §8.3, and the driver pattern is in
-   `silvia/tests/test_tui.py`. Keep the "models offline/online" caption
-   accurate.
+   capture method is described in §8.3, and the driver pattern (pipe input,
+   VT100 output, `app.renderer._last_screen`) is in `silvia/tests/test_tui.py`.
+   Keep the captions accurate about whether the models were online.
 4. **Re-generate the charts** from data: `python docs/assets/make_benchmark_plot.py`.
    Add new data sets as new scripts in `docs/assets/`, next to the data they
    plot.

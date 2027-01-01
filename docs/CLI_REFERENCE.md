@@ -77,10 +77,20 @@ Example: `silvia --model orchestrator run "summarise the README"`.
 ## The interactive interface (TUI)
 
 `silvia` with no command, or `silvia chat`, opens the interactive interface when
-both input and output are a terminal. It keeps the terminal's own scrollback, so
-scrolling, selecting and copying work as usual. Finished messages are printed
-once. Only the bottom of the screen is redrawn:
+both input and output are a terminal. It is a full-screen terminal application.
+It runs in the same terminal window (no new window or tab), fills it and
+follows resizes. It uses the alternate screen buffer where the terminal has
+one, so the shell's earlier output is hidden while SILVIA runs and comes back
+unchanged when you exit. On exit the cursor, input modes and colours are
+restored, and control returns to the shell.
 
+Top to bottom:
+
+- **Transcript:** the startup block (models, endpoints, context sizes), then
+  every finished message, tool line and reply. It scrolls inside SILVIA (keys
+  below, or the mouse wheel) and follows new output until you scroll up. While
+  you are scrolled up, a line above the input says how many newer lines are
+  below.
 - **Live area:** the streaming reply, "thinking" with the model's reasoning,
   running tools with their arguments, and running subagents.
 - **Input:** multi-line, with history and `/command` completion.
@@ -108,6 +118,9 @@ Press **Ctrl+O** to pick any tool call and see its full arguments and output.
 | Tab | complete a `/command` |
 | Ctrl+C | stop the running request; the session continues. When idle: clear the line, twice to exit |
 | Ctrl+O | tool call details |
+| PgUp / PgDn | scroll the transcript a page |
+| Ctrl+Home / Ctrl+End | top of the transcript / back to the newest output |
+| mouse wheel | scroll the transcript (see `SILVIA_TUI_MOUSE`) |
 | Ctrl+L | redraw |
 | Ctrl+D | exit (on an empty line) |
 
@@ -142,7 +155,12 @@ is still decided by the permission engine, exactly as in plain chat.
 The model's `ask_user` questions are answered the same way: a menu when it
 offers choices, otherwise the next thing you type.
 
-Logs go to `.silvia/tui.log`, not the screen.
+Logs go to `.silvia/tui.log`, not the screen. Anything written to the
+terminal would tear the full-screen layout.
+
+When you exit, the conversation is not left on the shell's screen, because the
+shell's own screen is restored. To keep a session's output in the terminal's
+scrollback, or to select text freely, use `silvia chat --plain`.
 
 **Plain chat** (line-based, as before) is used:
 - automatically when input or output is redirected, when `TERM=dumb`, or when
@@ -204,6 +222,7 @@ SILVIA reads them from the environment, then from `<SILVIA_HOME>/.env`.
 | `SILVIA_LOG_LEVEL` | `INFO` | log level of the TUI log file |
 | `META_MAX_ITERATIONS` | `5` | default meta-harness iterations |
 | `SILVIA_PLAIN` | unset | force plain chat |
+| `SILVIA_TUI_MOUSE` | `1` | `0` leaves the mouse to the terminal: plain click-drag selects text, and the transcript scrolls with PgUp/PgDn only. With it on, most terminals (Windows Terminal, iTerm2, GNOME Terminal) still select text with Shift+drag |
 | `SILVIA_GLYPHS` | auto | `unicode` or `ascii` TUI symbols |
 | `NO_COLOR` | unset | no colours in plain output |
 

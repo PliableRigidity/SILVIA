@@ -200,8 +200,8 @@ flowchart TB
     end
     B -->|subscribe| LS[tui/state.py LiveState]
     LS --> APP[tui/app.py SilviaTUI]
-    APP --> PT[prompt_toolkit layout<br/>live area · selector · input · status bar]
-    APP --> RICH[Rich rendering → scrollback]
+    APP --> PT[prompt_toolkit full-screen layout<br/>transcript · live area · selector · input · status bar]
+    APP --> RICH[Rich rendering → transcript lines]
     PE <-->|set_approver| APP
     C <--> APP
     C <--> PLAIN[cli/session.py ChatSession<br/>plain REPL]
@@ -213,10 +213,16 @@ flowchart TB
   the model override and compaction.
 - **Plain chat** (`ChatSession`): line-based. It is used for pipes,
   `TERM=dumb`, `--plain`, `--stream` and `SILVIA_PLAIN=1`.
-- **TUI** (`silvia/tui/`): prompt_toolkit in non-full-screen mode.
-  - Finished items are printed once into the terminal's own scrollback.
-  - Only the bottom of the screen is redrawn: the live area, the
-    approval/menu selector, the input and the status bar.
+- **TUI** (`silvia/tui/`): one persistent prompt_toolkit full-screen
+  `Application`.
+  - It takes over the terminal's viewport (the alternate screen buffer, where
+    the terminal has one) and gives the previous shell screen back on exit.
+  - Finished items (startup block, messages, tool lines, replies) go into the
+    transcript (`tui/transcript.py`). Each item is rendered by Rich once per
+    width and scrolls inside SILVIA. A resize re-renders the items at the new
+    width.
+  - Below the transcript are the live area, the approval/menu selector, the
+    input and the status bar. They are redrawn as events arrive.
   - It is a pure consumer of events. Removing it changes nothing in the core.
 
 **Event bus** (`silvia/events.py`): synchronous, in-process and best effort.

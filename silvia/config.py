@@ -130,5 +130,11 @@ BACKGROUND_DIR  = RUNTIME_DIR / "background"
 # warnings to stderr.
 LOG_LEVEL   = os.getenv("SILVIA_LOG_LEVEL", "INFO")
 
+# Full-screen interface: the mouse wheel scrolls the conversation. Set
+# SILVIA_TUI_MOUSE=0 to leave the mouse to the terminal (plain click-drag
+# text selection; scroll with PgUp/PgDn instead). With it on, most terminals
+# still select text with Shift+drag.
+TUI_MOUSE = os.getenv("SILVIA_TUI_MOUSE", "1").strip().lower() not in ("0", "false", "no", "off")
+
 # ── Web search ─────────────────────────────────────────────────────────────────
 SEARXNG_URL         = os.getenv("SEARXNG_URL", "")

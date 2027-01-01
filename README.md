@@ -50,13 +50,13 @@ Full instructions, including Linux and WSL: [docs/GETTING_STARTED.md](docs/GETTI
 | llama.cpp and PolyStrata clients, streaming with tools | ✅ working |
 | 17 tools, permission engine, approvals | ✅ working |
 | 8 subagent profiles via `delegate` | ✅ working (sequential, not parallel) |
-| CLI and interactive TUI, plain fallback, system-wide command | ✅ working (Windows console and WSL tested) |
+| CLI and full-screen interactive TUI, plain fallback, system-wide command | ✅ working (Windows Terminal and PowerShell tested) |
 | Skills (`SKILL.md`): list, find, load, import from a folder, file or git | ✅ working (git import: unverified) |
 | Benchmark (36 tasks) | ✅ working: worker 70/72 on Dec 31 (60/72 before the harness work), 32/36 in this checkpoint's single run (variance; see [BENCHMARKING.md](docs/BENCHMARKING.md)) |
 | Meta-harness | 🟡 prototype: promotion doesn't persist |
 | Persistent memory, skill learning, model adaptation, standalone install | 📋 planned ([ROADMAP.md](docs/ROADMAP.md)) |
 
-Tests: 235 SILVIA tests and 377 backend tests pass.
+Tests: 241 SILVIA tests and 377 backend tests pass.
 
 ### Documentation
 

@@ -30,6 +30,8 @@ silvia config show # effective settings
 | A tool result ends in "… saved to .silvia\tool-output\…" | the output exceeded `SILVIA_TOOL_RESULT_CHARS` | the full text is in that file; the model can page through it with `read_file` |
 | `web_search` is missing | `SEARXNG_URL` not set | set it to a SearXNG instance |
 | WSL: models offline | servers run on Windows | with mirrored networking `127.0.0.1` works; otherwise set `LLAMACPP_WORKER_URL` / `POLYSTRATA_BASE_URL` to the Windows host |
+| Can't select text with the mouse in the TUI | the mouse wheel is captured to scroll the transcript | Shift+drag selects in most terminals (Windows Terminal, iTerm2, GNOME Terminal); or set `SILVIA_TUI_MOUSE=0` |
+| The conversation is gone from the terminal after exit | the TUI runs on the alternate screen and restores the shell's screen on exit | expected; use `silvia chat --plain` to keep output in the terminal's scrollback |
 | Something went wrong in the TUI and nothing was printed | the TUI logs to a file, not the screen | `.silvia\tui.log` |
 | `skills import` says a skill "is already installed" | a skill with that name is in the skills folder | `silvia skills import <source> --force` replaces it |
 
@@ -57,9 +59,13 @@ correctness or safety.
 7. The model launch scripts are Windows-only and hold this machine's paths.
 8. The system prompt's hardware hints (PowerShell, `wmic`) are Windows-specific,
    even on Linux.
-9. The TUI was tested in the Windows console (PowerShell) and under a Linux pty
-   in WSL. It was not tested interactively in Windows Terminal, over SSH or
-   on native Linux. No Linux venv (`.venv-linux`) exists on this machine yet.
+9. The full-screen TUI was tested live in Windows Terminal 1.25 and in
+   PowerShell under ConPTY, with real models. The tests covered startup,
+   streaming, Ctrl+C cancellation, scrolling back, and restoring the shell
+   screen on exit. A live window resize and the mouse wheel are covered only
+   by automated tests (a VT100 output with a simulated resize). It was not
+   tested over SSH, on Linux or on macOS: no Linux environment with SILVIA's
+   dependencies exists on this machine yet.
 
 **Security** (details in [SECURITY.md](SECURITY.md#known-limitations))
 

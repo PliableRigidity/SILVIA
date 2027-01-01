@@ -1,9 +1,13 @@
 """SILVIA's interactive terminal interface (prompt_toolkit + Rich).
 
-Layout, bottom of the terminal (no full-screen takeover, so the terminal's own
-scrollback, selection and copy keep working):
+A full-screen application: it takes over the terminal's viewport (the
+alternate screen buffer, where the terminal has one), fills it, follows
+resizes, and gives the previous shell screen back on exit. Layout, top to
+bottom:
 
-    <scrollback: finished messages, tool lines, replies>      printed once
+    transcript     startup block, then finished messages, tool lines and
+                   replies; scrollable (PgUp/PgDn, Ctrl+Home/End, mouse wheel)
+    ↓ indicator    when scrolled up: how many newer lines are below
     live area      streaming reply / thinking / running tools / subagents
     selector       approvals and menus, when one is open
     ──────────────
@@ -24,9 +28,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from prompt_toolkit.application import Application, run_in_terminal
+from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.filters import Condition, has_completions
+from prompt_toolkit.filters import Condition, has_completions, is_done
 from prompt_toolkit.formatted_text import ANSI, FormattedText
 from prompt_toolkit.history import FileHistory, InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
@@ -34,7 +38,9 @@ from prompt_toolkit.key_binding.defaults import load_key_bindings
 from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
-from prompt_toolkit.layout.menus import CompletionsMenu
+from prompt_toolkit.layout.margins import ScrollbarMargin
+from prompt_toolkit.layout.menus import CompletionsMenuControl
+from prompt_toolkit.layout.scrollable_pane import ScrollOffsets
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import SearchToolbar
 from rich.console import Group
@@ -45,6 +51,7 @@ from silvia.events import get_event_bus
 from . import commands as cmds
 from . import render as r
 from .state import LiveState, summarize_args
+from .transcript import BLANK, Transcript
 
 log = logging.getLogger(__name__)
 G = r.G
@@ -74,13 +81,12 @@ class SilviaTUI:
         self.conv = Conversation(model_override=model_override)
         self.state = LiveState()
         self.models: list[dict[str, Any]] = []
-        self.console = r.make_console()
         self.log_path = cfg.RUNTIME_DIR / "tui.log"
         self._turn: asyncio.Task | None = None
         self._queue: list[str] = []
         self._selector: Selector | None = None
         self._ask: tuple[str, asyncio.Future] | None = None   # free-text ask_user
-        self._prints: asyncio.Queue | None = None
+        self.transcript = Transcript(self._render_item)
         self._last_ctrl_c = 0.0
         self._md_cache: tuple[tuple, str] = ((), "")
         self._unsubscribe = None
@@ -99,6 +105,7 @@ class SilviaTUI:
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         root.addHandler(fh)
         root.setLevel(getattr(logging, str(self.cfg.LOG_LEVEL).upper(), logging.INFO))
+        logging.captureWarnings(True)   # a warning on stderr would tear the screen too
 
     async def refresh_models(self) -> None:
         from silvia.inference.model_registry import ModelRole
@@ -130,27 +137,30 @@ class SilviaTUI:
     # ── Output ────────────────────────────────────────────────────────────────
 
     def print(self, *renderables) -> None:
-        """Queue finished output for the scrollback (printed above the input)."""
-        if self._prints is None:
-            for x in renderables:
-                self.console.print(x)
-            return
-        self._prints.put_nowait(renderables)
+        """Add finished output to the transcript (the scrollable conversation)."""
+        for x in renderables:
+            self.transcript.append(x)
+        if self.app:
+            self.app.invalidate()
 
-    async def _printer(self) -> None:
-        while True:
-            batch = [await self._prints.get()]
-            while not self._prints.empty():
-                batch.append(self._prints.get_nowait())
+    @staticmethod
+    def _render_item(item, width: int) -> str:
+        # Groups and Markdown end with a newline; console.print would not show
+        # it as an extra empty line, so neither does the transcript.
+        text = r.to_ansi(item, width)
+        return text[:-1] if text.endswith("\n") else text
 
-            def out() -> None:
-                for group in batch:
-                    for x in group:
-                        self.console.print(x)
-            try:
-                await run_in_terminal(out, in_executor=False)
-            except Exception:
-                log.exception("print failed")
+    def transcript_text(self, width: int = 100) -> str:
+        """The transcript as plain text (tests, captures)."""
+        import io
+        out = io.StringIO()
+        c = r.make_console(file=out, width=width)
+        for item in self.transcript.items:
+            if item is BLANK:
+                c.print()
+            else:
+                c.print(item)
+        return out.getvalue()
 
     def _on_event(self, ev) -> None:
         self.state.handle(ev)
@@ -250,6 +260,12 @@ class SilviaTUI:
     def _has_live(self) -> bool:
         return self.state.busy or bool(self._queue) or self._ask is not None
 
+    def _below_text(self):
+        n = self.transcript.offset
+        return FormattedText([("class:scroll",
+                               f" {G.down} {n} newer line{'s' if n != 1 else ''} below "
+                               f"{G.sep} PgDn scrolls down {G.sep} Ctrl+End jumps to the end")])
+
     # ── Status bar ────────────────────────────────────────────────────────────
 
     def _status_text(self):
@@ -279,7 +295,8 @@ class SilviaTUI:
              if s.active_subagents or s.queued_subagents else "", "class:status", 7),
             (f" {G.sep} {status}", "class:status.state", 8),
         ]
-        keys = ("  ^C interrupt  ^O details  /help" if s.busy else "  ^O details  /help  ^D exit")
+        keys = ("  ^C interrupt  ^O details  /help" if s.busy
+                else "  PgUp scroll  ^O details  /help  ^D exit")
         segs.append((keys, "class:status.keys", 2))
         while sum(len(t) for t, _, _ in segs) > w and len(segs) > 1:
             drop = min((i for i, x in enumerate(segs) if x[0]), key=lambda i: segs[i][2], default=None)
@@ -571,6 +588,22 @@ class SilviaTUI:
         def _(e):
             asyncio.ensure_future(self._details())
 
+        @kb.add("pageup", filter=~selecting)
+        def _(e):
+            self.transcript.page(1)
+
+        @kb.add("pagedown", filter=~selecting)
+        def _(e):
+            self.transcript.page(-1)
+
+        @kb.add("c-home", filter=~selecting)
+        def _(e):
+            self.transcript.to_top()
+
+        @kb.add("c-end", filter=~selecting)
+        def _(e):
+            self.transcript.to_bottom()
+
         @kb.add("c-l")
         def _(e):
             e.app.renderer.clear()
@@ -597,15 +630,27 @@ class SilviaTUI:
                            height=Dimension(min=1, max=12), wrap_lines=True,
                            get_line_prefix=prefix, dont_extend_height=True)
         rule = Window(height=1, char=G.rule, style="class:rule")
+        # The transcript takes all the height the other parts don't need.
+        transcript = Window(self.transcript, height=Dimension(min=1, weight=1000),
+                            wrap_lines=False)
+        below = Window(FormattedTextControl(self._below_text), height=1, style="class:scroll")
         live = Window(FormattedTextControl(self._live_text), wrap_lines=False,
                       height=lambda: Dimension(max=self._live_max()), dont_extend_height=True)
         selector = Window(FormattedTextControl(self._selector_text), wrap_lines=True,
                           dont_extend_height=True)
         status = Window(FormattedTextControl(self._status_text), height=1, style="class:status")
-        # The command menu sits above the input, inside the layout (a float
-        # below the cursor would cover the status bar in a non-full-screen app).
-        menu = CompletionsMenu(max_height=10, scroll_offset=1)
+        # The command menu sits above the input. It is only as tall as its
+        # entries (up to 10), never stretched into the free space.
+        menu = ConditionalContainer(
+            Window(CompletionsMenuControl(), height=Dimension(min=1, max=10),
+                   dont_extend_height=True, dont_extend_width=True,
+                   scroll_offsets=ScrollOffsets(top=1, bottom=1),
+                   right_margins=[ScrollbarMargin(display_arrows=True)],
+                   style="class:completion-menu"),
+            filter=has_completions & ~is_done)
         body = HSplit([
+            transcript,
+            ConditionalContainer(below, filter=Condition(lambda: self.transcript.offset > 0)),
             ConditionalContainer(live, filter=Condition(self._has_live)),
             ConditionalContainer(selector, filter=Condition(lambda: self._selector is not None)),
             menu,
@@ -618,6 +663,7 @@ class SilviaTUI:
         root = body
         style = Style.from_dict({
             "rule": "#3a3a3a",
+            "scroll": "#8a8a8a",
             "prompt": f"{r.GOLD} bold",
             "status": "bg:#1f1f1f #9e9e9e",
             "status.brand": f"bg:#1f1f1f {r.GOLD} bold",
@@ -636,8 +682,9 @@ class SilviaTUI:
         })
         kb = merge_key_bindings([load_key_bindings(), self._key_bindings(buf)])
         app = Application(layout=Layout(root, focused_element=input_win), key_bindings=kb,
-                          style=style, full_screen=False, mouse_support=False,
-                          erase_when_done=False, input=input, output=output)
+                          style=style, full_screen=True,
+                          mouse_support=Condition(lambda: self.cfg.TUI_MOUSE),
+                          input=input, output=output)
         app.ttimeoutlen = 0.05   # Esc responds quickly (it also prefixes Alt keys)
         app.timeoutlen = 0.4     # and so does Esc as the start of Alt+Enter
         self.app = app
@@ -648,11 +695,8 @@ class SilviaTUI:
         from silvia.tools.coordination import set_user_asker
         self._setup_logging()
         await self.refresh_models()
-        self.console.print(self.startup_renderable())
-        self.console.print()
+        self.print(self.startup_renderable(), BLANK)
         app = self.build_app(input=input, output=output)
-        self._prints = asyncio.Queue()
-        printer = asyncio.ensure_future(self._printer())
         self._unsubscribe = get_event_bus().subscribe(self._on_event)
         perm = get_permission_engine()
         perm.set_approver(self.approve)
@@ -668,15 +712,12 @@ class SilviaTUI:
                     await self._turn
                 except BaseException:
                     pass
-            printer.cancel()
             self._unsubscribe()
             perm.set_approver(None)
             set_user_asker(None)
             await self.conv._mm.close_all()
-        try:
-            self.console.print(r.info_line("Goodbye."))
-        except Exception:
-            pass
+        # prompt_toolkit has left the alternate screen and restored the cursor,
+        # input modes and colours: the shell's screen is back as it was.
 
 
 def interface_unavailable_reason() -> str | None:

@@ -39,7 +39,7 @@ flowchart LR
 | Permission engine: roots, credential files, dangerous-command block, approvals | ✅ | limitations in [SECURITY.md](SECURITY.md) |
 | Subagents: 8 profiles, allowlists, budgets, timeouts, result blocks, session facts | ✅ | sequential only |
 | CLI: chat, run, status, doctor, models, agents, tools, skills, benchmark, config | ✅ | |
-| Interactive TUI (streaming, tool/subagent activity, status bar, slash commands, approvals) | ✅ | Windows console and WSL pty tested; Windows Terminal and SSH 🔍 |
+| Interactive TUI, full screen (scrollable transcript, streaming, tool/subagent activity, status bar, slash commands, approvals) | ✅ | Windows Terminal and PowerShell (ConPTY) tested live; Linux and SSH 🔍 |
 | Plain-chat fallback, `python -m silvia`, a system-wide `silvia` command | ✅ | |
 | Event bus decoupling the UI | ✅ | |
 | Benchmark: 36 tasks, behavioural grading, metrics, compare | ✅ | worker 70/72 (Dec 31), 32/36 single run at this checkpoint (variance) |
@@ -50,9 +50,10 @@ flowchart LR
 - ✅ remove the no-op execution profiles, and validate the profile;
 - ✅ remove the unused settings and dead approval code;
 - ✅ give subagents the session facts;
-- 📋 test the TUI in Windows Terminal, over SSH and on Linux with
-  `.venv-linux`. This needs a manual session, and for Linux a package install
-  into a new venv.
+- ✅ full-screen TUI: alternate screen, scrollable transcript, restored shell
+  screen on exit (tested live in Windows Terminal and PowerShell);
+- 📋 test the full-screen TUI over SSH and on Linux with `.venv-linux`. This
+  needs a manual session, and for Linux a package install into a new venv.
 
 ## Phase 2: Universal skill adapter and interoperability
 

@@ -187,17 +187,19 @@ silvia run "what GPU do I have?"    # one task, prints the answer, exits
 In the TUI:
 - type `/help` for commands and keys;
 - `Ctrl+C` stops a running request (the session continues);
-- `Ctrl+D` exits.
+- `PgUp` / `PgDn` (or the mouse wheel) scroll back through the conversation;
+- `Ctrl+D` exits, and the shell's screen comes back as it was.
 
 ## 8. Platform notes
 
 | Platform | Status | Notes |
 |---|---|---|
-| Windows PowerShell 5.1 / classic console | Working (tested) | TUI uses ASCII symbols (`SILVIA_GLYPHS=unicode` to override) |
-| Windows Terminal | Partial: glyph detection via `WT_SESSION` | Not tested interactively at this checkpoint |
+| Windows Terminal | Working (full-screen TUI tested live, 1.25) | Unicode symbols; Shift+drag selects text while the mouse wheel scrolls SILVIA |
+| Windows PowerShell 5.1 under ConPTY | Working (full-screen TUI tested live) | TUI uses ASCII symbols outside Windows Terminal (`SILVIA_GLYPHS=unicode` to override) |
+| Classic console window (conhost) | Expected to work, not re-tested with the full-screen TUI | prompt_toolkit switches to its own screen buffer there |
 | Git Bash (mintty) | Working for chat | `silvia run` without `--yes` declines commands there, because stdin is a pipe, not a console |
-| WSL (Ubuntu 24.04) | Working (TUI driven under a pty) | Needs its own venv (`.venv-linux`); not yet created on this machine |
+| WSL (Ubuntu 24.04) | Unverified for the full-screen TUI | Needs its own venv (`.venv-linux`); not yet created on this machine |
 | Linux | Unverified beyond WSL | Server launchers are Windows-only |
-| SSH | Unverified for the TUI | Plain chat is line-based and works in any SSH session; a dropped connection ends the TUI cleanly |
+| SSH | Unverified for the full-screen TUI | Plain chat is line-based and works in any SSH session; a dropped connection ends the TUI cleanly |
 
 See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) when something doesn't start.
